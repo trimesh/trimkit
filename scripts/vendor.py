@@ -127,23 +127,36 @@ def _scan(files: list[Path], flags: list[str]) -> tuple[set[Path], set[str]]:
     if clang is None:
         sys.exit("`clang++` is not installed: closure upstreams are scanned with it")
 
+    # C sources (wasm2c's and its runtime's) are scanned as the build
+    # compiles them, as GNU C11, and the rest as C++17
+    languages = (
+        (("-x", "c", "-std=gnu11"), [f for f in files if f.suffix == ".c"]),
+        (("-std=c++17", "-nostdinc++"), [f for f in files if f.suffix != ".c"]),
+    )
+
     def one(target: str) -> str:
-        command = [
-            clang,
-            f"--target={target}",
-            "-std=c++17",
-            "-nostdinc++",
-            "-nostdlibinc",
-            # fast_float #errors without this, which standard headers would define
-            "-DFLT_EVAL_METHOD=0",
-            *flags,
-            "-MM",
-            "-MG",
-        ]
-        result = subprocess.run([*command, *map(str, files)], capture_output=True, text=True, check=False)
-        if result.returncode:
-            sys.exit(f"dependency scan for {target} failed:\n{result.stderr}")
-        return result.stdout
+        said = []
+        for language, scanned in languages:
+            if not scanned:
+                continue
+            command = [
+                clang,
+                f"--target={target}",
+                *language,
+                "-nostdlibinc",
+                # fast_float #errors without this, which standard headers would define
+                "-DFLT_EVAL_METHOD=0",
+                *flags,
+                "-MM",
+                "-MG",
+            ]
+            result = subprocess.run(
+                [*command, *map(str, scanned)], capture_output=True, text=True, check=False
+            )
+            if result.returncode:
+                sys.exit(f"dependency scan for {target} failed:\n{result.stderr}")
+            said.append(result.stdout)
+        return "\n".join(said)
 
     found, missing = set(), set()
     with concurrent.futures.ThreadPoolExecutor(len(CLOSURE_TARGETS)) as pool:

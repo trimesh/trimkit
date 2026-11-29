@@ -266,6 +266,31 @@ static void release_aligned(void* block, std::align_val_t alignment) {
     }
 }
 
+// the sandbox's guest's memory (src/sandbox/memory.c): grown by realloc, which
+// moves a large block without copying it where it can, through the door for
+// what it adds; nullptr when that doesn't fit, which the guest sees as a
+// memory.grow that failed
+extern "C" void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept;
+extern "C" void trimkit_guest_release(void* block) noexcept;
+void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept {
+    const std::int64_t before = block == nullptr ? 0 : held(block, 0);
+    std::int64_t entered = 0;
+    try {
+        entered = admit(static_cast<std::size_t>(std::max<std::int64_t>(static_cast<std::int64_t>(bytes) - before, 0)));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    void* grown = std::realloc(block, std::max<std::size_t>(bytes, 1));
+    if (grown == nullptr) {
+        granted.fetch_sub(entered, std::memory_order_relaxed);
+        return nullptr;
+    }
+    tally(held(grown, 0) - before - entered);
+    return grown;
+}
+
+void trimkit_guest_release(void* block) noexcept { release(block); }
+
 // NOLINTEND(cppcoreguidelines-no-malloc, cppcoreguidelines-owning-memory)
 
 // Replaced for this extension alone: nothing but its init function leaves it

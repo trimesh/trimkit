@@ -1,0 +1,42 @@
+kind: perf
+
+upstream: not reported; it changes no behavior.
+
+Two files include <iostream> and use nothing from it: macros.h only names
+std::cout in its LOG and VLOG macros, which nothing in draco expands. Since
+GCC 13, libstdc++'s <iostream> makes every file that includes it reference
+std::ios_base_library_init, which --gc-sections can't drop. That starts
+cout, cin, cerr and every locale facet in each process. Measured 2026-11-28
+on the x86_64 dev build, in a statically linked decoder program trimkit no
+longer ships: they were 458 KB of its 1,026 KB. draco is now built only for
+its WebAssembly guest (src/guest.cpp) and the fuzzers, where the same
+include would pull libc++'s streams and locales into the guest.
+
+--- a/src/draco/compression/expert_encode.cc
++++ b/src/draco/compression/expert_encode.cc
+@@ -14,7 +14,10 @@
+ //
+ #include "draco/compression/expert_encode.h"
+ 
+-#include <iostream>
++//// TRIMKIT PATCH: perf.no-iostream
++// <iostream> was here, unused: it starts cout and every locale facet in
++// each process that links this, and a static link carries ~400 KB of them
++//// TRIMKIT END PATCH
+ #include <memory>
+ #include <ostream>
+ #include <string>
+--- a/src/draco/core/macros.h
++++ b/src/draco/core/macros.h
+@@ -31,7 +31,10 @@
+ #define DRACO_LOGE printf
+ #endif
+ 
+-#include <iostream>
++//// TRIMKIT PATCH: perf.no-iostream
++// <iostream> was here, unused: it starts cout and every locale facet in
++// each process that links this, and a static link carries ~400 KB of them
++//// TRIMKIT END PATCH
+ namespace draco {
+ 
+ #ifndef FALLTHROUGH_INTENDED

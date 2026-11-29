@@ -94,7 +94,11 @@ IN_PROCESS = """
     pthread_once pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait pthread_cond_broadcast
     sched_getaffinity __sched_cpualloc __sched_cpucount __sched_cpufree sysconf clock_gettime
 """
-C_IMPORTS = {*IN_PROCESS.split(), *" ".join(REACHING).split()}
+# and the sandbox's runtime (src/sandbox/sandbox.cpp, wasm2c's): a trap
+# returns to the call that ran the guest by sigsetjmp and siglongjmp, glibc's
+# names or musl's, and the guest's floats round toward zero as WebAssembly's do
+GUEST_RUNTIME = "__sigsetjmp __longjmp_chk sigsetjmp siglongjmp trunc"
+C_IMPORTS = {*IN_PROCESS.split(), *GUEST_RUNTIME.split(), *" ".join(REACHING).split()}
 # the C++ runtime's, but for what reaches files, devices or threads
 CXX_RUNTIME = re.compile(r"_Z|__cxa_|_Unwind_|__gxx_personality|__dynamic_cast")
 CXX_REACHING = re.compile(r"filesystem|fstream|filebuf|random_device|_ZNSt6thread")

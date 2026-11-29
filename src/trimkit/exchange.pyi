@@ -1,10 +1,14 @@
 """
-Reading and writing data formats: draco and SVG paths.
+Reading and writing data formats: glTF's compression and SVG paths.
 
 Attributes
 ----------
 DracoKind : enum.IntEnum
   What a draco attribute holds, as `draco_encode` takes it.
+MeshoptMode : enum.IntEnum
+  How a meshopt bufferView is encoded: the extension's `mode`.
+MeshoptFilter : enum.IntEnum
+  What a meshopt bufferView's bytes are filtered by: the extension's `filter`.
 SvgKind : enum.IntEnum
   What drew an SvgSegment, its `kind` field.
 SvgSegment : numpy.dtype
@@ -61,6 +65,70 @@ class DracoKind(enum.IntEnum):
     GENERIC = 4
     """Anything else, stored losslessly by default."""
 
+class MeshoptMode(enum.IntEnum):
+    """
+    How a meshopt bufferView is encoded: the extension's `mode`.
+
+    Attributes
+    ----------
+    ATTRIBUTES
+      Vertex attributes: a byteStride that is a multiple of 4, up to 256.
+    TRIANGLES
+      Triangle indices: a count that is a multiple of 3, a byteStride of 2 or 4.
+    INDICES
+      Any other indices: a byteStride of 2 or 4.
+    """
+
+    ATTRIBUTES = 0
+    """Vertex attributes: a byteStride that is a multiple of 4, up to 256."""
+
+    TRIANGLES = 1
+    """
+    Triangle indices: a count that is a multiple of 3, a byteStride of 2 or 4.
+    """
+
+    INDICES = 2
+    """Any other indices: a byteStride of 2 or 4."""
+
+class MeshoptFilter(enum.IntEnum):
+    """
+    What a meshopt bufferView's bytes are filtered by: the extension's `filter`.
+
+    Attributes
+    ----------
+    NONE
+      The bytes as the codec decodes them.
+    OCTAHEDRAL
+      Unit vectors as signed normalized 8 or 16 bit xyzw: a byteStride of 4 or 8.
+    QUATERNION
+      Unit quaternions as signed normalized 16 bit xyzw: a byteStride of 8.
+    EXPONENTIAL
+      float32 values from a shared exponent and a 24 bit mantissa: any byteStride.
+    COLOR
+      RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8.
+    """
+
+    NONE = 0
+    """The bytes as the codec decodes them."""
+
+    OCTAHEDRAL = 1
+    """
+    Unit vectors as signed normalized 8 or 16 bit xyzw: a byteStride of 4 or 8.
+    """
+
+    QUATERNION = 2
+    """Unit quaternions as signed normalized 16 bit xyzw: a byteStride of 8."""
+
+    EXPONENTIAL = 3
+    """
+    float32 values from a shared exponent and a 24 bit mantissa: any byteStride.
+    """
+
+    COLOR = 4
+    """
+    RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8.
+    """
+
 def draco_encode(faces: Annotated[NDArray[numpy.int64], dict(shape=(None, 3), order='C', device='cpu', writable=False)], attributes: Sequence[NDArray], kinds: Annotated[NDArray[numpy.int64], dict(shape=(None,), order='C', device='cpu', writable=False)], *, quantization_bits: int | numpy.integer | None = None) -> bytes:
     """
     Compress a glTF triangle primitive, keeping vertex order.
@@ -90,6 +158,11 @@ def draco_encode(faces: Annotated[NDArray[numpy.int64], dict(shape=(None, 3), or
     buffer : bytes
       The draco buffer for the extension's `bufferView`.
 
+    Notes
+    -----
+    Encoded by draco in the same sandbox as `draco_decode`'s: a crash there
+    raises RuntimeError, and a mesh past its 4 GB MemoryError.
+
     Examples
     --------
     >>> import numpy as np
@@ -102,31 +175,35 @@ def draco_encode(faces: Annotated[NDArray[numpy.int64], dict(shape=(None, 3), or
     'bytes'
     """
 
-def draco_decode(buffer: Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)], draco_attributes: Annotated[NDArray[numpy.int64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> tuple[NDArray[numpy.int64], tuple[NDArray, ...]]:
+def draco_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]]) -> list[tuple[NDArray[numpy.int64], dict[int, NDArray]]]:
     """
-    Decompress a glTF draco buffer, decoding it once.
+    Decompress glTF draco buffers, every one at once.
 
     Parameters
     ----------
-    buffer : bytes, memoryview or (n,) uint8
-      The contents of the extension's `bufferView`.
-    draco_attributes : (k,) int64
-      The draco attribute numbers to return, from the extension's
-      `attributes` JSON, in the order wanted.
+    buffers : sequence of bytes, memoryview or (n,) uint8
+      The contents of each primitive's extension `bufferView`.
 
     Returns
     -------
-    faces : (f, 3) int64
-      Triangles indexing the attribute rows.
-    attributes : tuple of (n,) or (n, c) arrays
-      One per requested draco attribute, in the requested order
-      and stored component type.
+    meshes : list of (faces, attributes)
+      One per buffer, in order. `faces` is (f, 3) int64, triangles indexing
+      the attribute rows. `attributes` is every attribute the buffer holds, by
+      its draco unique id, which the extension's `attributes` JSON maps each
+      glTF name to: an (n,) or (n, c) array of the type draco stored.
 
     Notes
     -----
-    It has no size limit: a buffer of a few bytes can really hold
-    millions of points. What it declares beyond the memory available
-    raises MemoryError.
+    Every buffer is decoded by draco compiled to WebAssembly and run inside
+    this process (a sandbox, as Firefox runs its riskier libraries), each in
+    an instance of its own on every core: whatever a damaged or hostile
+    buffer makes draco do, it does in that instance's memory, which holds
+    nothing else, and it can't reach a file, the network or anything of
+    Python's. The lowest buffer that fails is the one raised: ValueError if
+    it isn't a mesh, RuntimeError if draco crashed, and MemoryError for one
+    that declares more than the memory available, or than the sandbox's 4
+    GB. A buffer of a few bytes can really hold millions of points. Only
+    draco bitstream 2.2, glTF's, decodes.
 
     Examples
     --------
@@ -135,10 +212,91 @@ def draco_decode(buffer: Annotated[NDArray[numpy.uint8], dict(shape=(None,), ord
     >>> vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     >>> faces = np.array([[0, 1, 2]], dtype=np.int64)
     >>> kinds = np.array([trimkit.exchange.DracoKind.POSITION], dtype=np.int64)
-    >>> buffer = np.frombuffer(trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds), np.uint8)
-    >>> faces, attributes = trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))
+    >>> buffer = trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds)
+    >>> meshes = trimkit.exchange.draco_decode([buffer])
+    >>> faces, attributes = meshes[0]
     >>> faces.tolist(), attributes[0].tolist()
     ([[0, 1, 2]], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    """
+
+def meshopt_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]], layouts: Annotated[NDArray[numpy.int64], dict(shape=(None, 4), order='C', device='cpu', writable=False)]) -> list[NDArray[numpy.uint8]]:
+    """
+    Decompress glTF meshopt bufferViews, every one at once.
+
+    Parameters
+    ----------
+    buffers : sequence of bytes, memoryview or (n,) uint8
+      Each bufferView's compressed bytes: the extension's `buffer`,
+      `byteOffset` and `byteLength`.
+    layouts : (n, 4) int64
+      One row per buffer, the extension's own values: `count`, `byteStride`,
+      `mode` as a `MeshoptMode` and `filter` as a `MeshoptFilter`.
+
+    Returns
+    -------
+    views : list of (count, byteStride) uint8
+      Each bufferView decoded and its filter undone: what its accessors read,
+      as they would an uncompressed bufferView's bytes.
+
+    Notes
+    -----
+    Every layout is checked against the extension's rules before any bytes
+    are read, and the lowest that breaks one raises ValueError. Then every
+    buffer is decoded on every core by meshoptimizer's own decoders, which
+    were written for untrusted files and run as normal code: the lowest
+    buffer that isn't its layout's stream raises ValueError, and one that
+    needs more memory than there is MemoryError.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import trimkit
+    >>> rows = np.arange(24, dtype=np.uint8).reshape(2, 12)
+    >>> mode = trimkit.exchange.MeshoptMode.ATTRIBUTES
+    >>> [buffer] = trimkit.exchange.meshopt_encode([rows], np.array([mode], dtype=np.int64))
+    >>> layouts = np.array([[2, 12, mode, trimkit.exchange.MeshoptFilter.NONE]], dtype=np.int64)
+    >>> views = trimkit.exchange.meshopt_decode([buffer], layouts)
+    >>> bool((views[0] == rows).all())
+    True
+    """
+
+def meshopt_encode(views: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(None, None), order='C', device='cpu', writable=False)]], modes: Annotated[NDArray[numpy.int64], dict(shape=(None,), order='C', device='cpu', writable=False)]) -> list[bytes]:
+    """
+    Compress glTF bufferViews with meshopt, every one at once.
+
+    Parameters
+    ----------
+    views : sequence of (count, byteStride) uint8
+      Each bufferView's bytes, a row per element.
+    modes : (n,) int64
+      Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
+      multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
+      bytes, and TRIANGLES a count that is a multiple of 3.
+
+    Returns
+    -------
+    buffers : list of bytes
+      Each view compressed, unfiltered, for the extension's `buffer`:
+      attributes at vertex codec version 0, as EXT_meshopt_compression
+      requires. Attributes and INDICES decode to exactly the same bytes;
+      TRIANGLES to the same triangles in the same order, each of which may
+      start at a different vertex.
+
+    Notes
+    -----
+    Encoded on every core by meshoptimizer's own encoders.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import trimkit
+    >>> indices = np.array([0, 1, 2, 2, 1, 3], dtype=np.uint16).view(np.uint8).reshape(6, 2)
+    >>> mode = trimkit.exchange.MeshoptMode.TRIANGLES
+    >>> buffers = trimkit.exchange.meshopt_encode([indices], np.array([mode], dtype=np.int64))
+    >>> layouts = np.array([[6, 2, mode, trimkit.exchange.MeshoptFilter.NONE]], dtype=np.int64)
+    >>> views = trimkit.exchange.meshopt_decode(buffers, layouts)
+    >>> views[0].view(np.uint16).reshape(-1, 3).shape
+    (2, 3)
     """
 
 class SvgKind(enum.IntEnum):

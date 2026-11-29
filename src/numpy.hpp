@@ -147,6 +147,14 @@ using Out = nb::ndarray<nb::numpy, T>;
 // a numpy output whose dtype is only known at runtime, and a tuple of them
 using AnyOut = nb::ndarray<nb::numpy>;
 using AnyOuts = nb::typed<nb::tuple, AnyOut, nb::ellipsis>;
+// and a dict of them by number: a draco buffer's attributes by unique id
+using AnyOutsById = nb::typed<nb::dict, int, AnyOut>;
+
+// how a sequence of byte buffers reads in a signature, each an (n,) uint8
+// array, bytes or memoryview (`read_byte_items`), and a sequence of byte rows,
+// each (count, stride) uint8
+using ByteBuffers = nb::typed<nb::sequence, Array<std::uint8_t, -1>>;
+using ByteRows = nb::typed<nb::sequence, Array<std::uint8_t, -1, -1>>;
 
 // numpy's objects kept for every call after: called once, by NB_MODULE
 inline void init_numpy();
@@ -601,6 +609,17 @@ std::vector<Mesh<Index>> read_meshes(const Meshes& meshes) {
     std::vector<Mesh<Index>> read(nb::len(meshes));
     for (std::size_t m = 0; m < read.size(); m++) {
         read[m] = read_mesh<Index>(meshes[m], "meshes[" + std::to_string(m) + "]");
+    }
+    return read;
+}
+
+// every item of a sequence read as `read` reads an array, named `name[i]`,
+// before anything is done with any of them: bytes and memoryviews in place
+template <nb::ssize_t... Shape, typename Sequence>
+std::vector<In<std::uint8_t, Shape...>> read_byte_items(const Sequence& items, const std::string& name) {
+    std::vector<In<std::uint8_t, Shape...>> read(nb::len(items));
+    for (std::size_t i = 0; i < read.size(); i++) {
+        read[i] = trimkit::read<std::uint8_t, Shape...>(items[i], name + "[" + std::to_string(i) + "]");
     }
     return read;
 }

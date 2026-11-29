@@ -12,13 +12,17 @@ from helpers import draco_faces_bomb, draco_points_bomb
 
 import trimkit
 
-decode = trimkit.exchange.draco_decode
+
+def decode(buffer):
+    # one buffer's decode, in draco's guest, whose memory grows through
+    # the allocation door: what doesn't fit is raised here as MemoryError
+    return trimkit.exchange.draco_decode([buffer])[0]
 
 
-def refused(call, *arguments) -> bool:
+def refused(call, *arguments, also=()) -> bool:
     try:
         call(*arguments)
-    except MemoryError:
+    except (MemoryError, *also):
         return True
     return False
 
@@ -27,7 +31,6 @@ def main() -> None:
     limit = pathlib.Path("/sys/fs/cgroup/memory.max").read_text().strip()
     assert limit != "max", "run this in a container with a memory limit"
     limit = int(limit)
-    wanted = np.zeros(1, np.int64)
 
     # a path past the limit: each `h1` is two bytes of a 56-byte segment and a
     # 16-byte vertex
@@ -35,16 +38,23 @@ def main() -> None:
     assert refused(trimkit.exchange.svg_parse, lines), "a path past the limit parsed"
     del lines
 
-    # past the limit in one request, as 16 float32s a point. From 2**31 points
-    # draco's own arithmetic refuses the count, a ValueError touching nothing
+    # past the limit in one request, as 16 float32s a point. Past what the
+    # guest addresses, 4 GB, draco's own arithmetic in its 32 bits
+    # refuses the count, a ValueError touching nothing, as it does natively
+    # from 2**31 points
     for points in (limit // 16, 1_000_000_000):
-        assert refused(decode, draco_points_bomb(points), wanted), f"{points} points decoded in {limit} bytes"
-    assert refused(decode, draco_faces_bomb(), wanted), "every face a header can declare decoded"
+        bomb = draco_points_bomb(points)
+        assert refused(decode, bomb, also=(ValueError,)), f"{points} points decoded in {limit} bytes"
+    assert refused(decode, draco_faces_bomb(), also=(ValueError,)), "every face a header can declare decoded"
+    # a meshopt view of more bytes than the limit, which its layout alone declares
+    mode = trimkit.exchange.MeshoptMode.ATTRIBUTES
+    layouts = np.array([[limit // 4 + 1, 8, mode, trimkit.exchange.MeshoptFilter.NONE]], np.int64)
+    assert refused(trimkit.exchange.meshopt_decode, [b"\xa0"], layouts), "a view past the limit decoded"
     # these fill whatever is available, however it is asked for: either answer
     # will do, as what fails this is being killed
     for points in (limit // 128, limit // 32):
         with contextlib.suppress(MemoryError, ValueError):
-            decode(draco_points_bomb(points), wanted)
+            decode(draco_points_bomb(points))
 
     # rows found in parallel: every box overlaps every query, so the pairs
     # (16 bytes each) outgrow the limit while the pool's workers are gathering
@@ -78,12 +88,14 @@ def main() -> None:
     assert refused(trimkit.contour, runs), f"{columns} columns of {length} voxels contoured within the limit"
     del runs
 
-    # what fits still works, at a quarter of the limit
+    # what fits still works: a draco mesh at a sixth of the limit, as
+    # draco's guest holds its own copy of each call's input and its answer
+    # beside the caller's, and the rest at a quarter
     kind = np.array([trimkit.exchange.DracoKind.GENERIC], np.int64)
-    points = limit // 4 // (4 * 3 * 2 + 4)
+    points = limit // 6 // (4 * 3 * 2 + 4)
     faces = np.arange(3 * (points // 3), dtype=np.int64).reshape((-1, 3))
     value = np.zeros((points, 3), np.float32)
-    decoded = decode(trimkit.exchange.draco_encode(faces, [value], kind), wanted)
+    decoded = decode(trimkit.exchange.draco_encode(faces, [value], kind))
     assert decoded[1][0].shape == value.shape
     del faces, value, decoded
     segments = limit // 4 // 96

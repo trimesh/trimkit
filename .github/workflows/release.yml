@@ -32,6 +32,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # the sandbox's guest as C (src/sandbox/generated/), built from its sources in
+  # the image, which has wasi-sdk and wasm2c: the same C for every platform,
+  # which the wheel jobs, outside the image, take from this one
+  guest:
+    name: the sandbox's guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - run: uv run scripts guest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest
+          path: src/sandbox/generated/
+
+  # its commands run in the image, so they build the guest themselves, and
+  # needn't wait for the guest job
   sdist:
     name: lint and sdist
     runs-on: ubuntu-24.04
@@ -58,6 +82,7 @@ jobs:
 
   wheels:
     name: wheels (${{ matrix.os }})
+    needs: guest
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +98,11 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: false
+      # the sandbox's guest as C, from the guest job: git doesn't hold it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: src/sandbox/generated
       # a native crash in any process writes a minidump here (Windows Error
       # Reporting's LocalDumps), which the job uploads if it fails
       - if: runner.os == 'Windows'
@@ -116,8 +146,14 @@ jobs:
     permissions:
       id-token: write # PyPI trusted publishing exchanges this token to upload
     steps:
+      # the sdist and the wheels, not the guest's C the wheel jobs shared
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: sdist
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheels-*
           path: dist
           merge-multiple: true
       # a version PyPI already has is left as it is: the push didn't bump it

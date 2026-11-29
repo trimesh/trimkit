@@ -24,6 +24,9 @@ The one way to build, test and check this package, locally and in CI alike:
                              another machine's images), when packaging changes
   uv run scripts generate    regenerate the shaders' SPIR-V, the stubs, the
                              README API summary and check/tests/golden.json
+  uv run scripts guest       the sandbox's guest as C in src/sandbox/generated/,
+                             which every other command builds first when its
+                             sources changed
   uv run scripts patch       write vendor/patches/ from the blocks in vendor/
   uv run scripts update      move every upstream and dependency to its newest
   uv run scripts format      format our C++ with the pinned clang-format
@@ -42,7 +45,8 @@ moved, CI runs every stage of `check` once a week (fuzzing for longer) and
 `distro --run --machine s390x` once a month. `check` is the gate, run
 before pushing. Everything but what ON_HOST names re-runs itself inside the
 image built from scripts/docker/Dockerfile, with the repository mounted
-read-only at /src (writable for `generate`) and builds under `build/docker/`,
+read-only at /src (writable for `generate`, `guest` and the vendoring
+commands) and builds under `build/docker/`,
 so it behaves the same on every machine and needs only Docker and uv on the
 host.
 
@@ -251,6 +255,7 @@ def cmd_test(args) -> None:
     # the image has a Vulkan device (Mesa's CPU one), so the device tests run
     build.pytest("--device-required", *test_files())
     run(build.python, CHECK / "tests" / "memory_limit.py", cwd=CHECK / "tests")
+    verify_guest(args.root)
     # decided once, on the host, by the cores asked for (`in_image`)
     cores = len(os.sched_getaffinity(0))
     if not args.planted:
@@ -259,6 +264,92 @@ def cmd_test(args) -> None:
         sys.exit(f"planted bugs asked for on {cores} cores, where the pool can't show them")
     elif not planted_bugs_tested(args.root):
         sys.exit("the suite passed a build with a planted bug (CODE_MUTANTS)")
+
+
+# check/verify/sandbox.cpp, run in `test`: the sandbox's guest failing on purpose,
+# built on src/sandbox/sandbox.cpp as it is, which must pass, then on each bug
+# planted in it (CODE_MUTANTS, "verify"), which must print its verdict. The
+# sources of ours it links (copied beside it, where a planted bug lands), and
+# the C it links as it is, built once for every run
+VERIFIED = "src/sandbox/sandbox.cpp"
+VERIFY_LINKED = ("src/sandbox/sandbox.cpp", "src/allocator.cpp")
+VERIFY_UNCHANGED = (
+    "src/sandbox/generated/guest.c",
+    "src/sandbox/memory.c",
+    "vendor/wabt/wasm2c/wasm-rt-impl.c",
+    "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
+)
+
+
+def verify_guest(root: Path) -> None:
+    upstreams = [MANIFEST.upstreams[u] for u in ("wabt", "simde")]
+    flags = [w for u in upstreams for d in u.include for w in ("-isystem", str(ROOT / d))]
+    flags += [f"-D{name}" for u in upstreams for name in u.defines]
+    built_once = root / "verify" / "unchanged"
+    built_once.mkdir(parents=True, exist_ok=True)
+
+    def compiled(source: str) -> Path:
+        # one of VERIFY_UNCHANGED, as C, once
+        out = built_once / (source.replace("/", "_") + ".o")
+        if not out.exists() or out.stat().st_mtime < (ROOT / source).stat().st_mtime:
+            c = ("-x", "c", "-std=gnu11", "-O1", "-w")
+            run(tool("clang"), *c, *flags, "-c", ROOT / source, "-o", out, capture=True)
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        unchanged = list(pool.map(compiled, VERIFY_UNCHANGED))
+
+    def ran(job: tuple[str, str | None]) -> tuple[str, int, str]:
+        # (who, its exit code, its output): the harness built from the sources
+        # with `mutated` in place of VERIFIED
+        who, mutated = job
+        here = root / "verify" / who
+        shutil.rmtree(here, ignore_errors=True)
+        (here / "check" / "verify").mkdir(parents=True)
+        # our headers and VERIFY_LINKED where they are, as their includes expect
+        headers = [p for p in builder.tracked_under(ROOT / "src") if p.suffix == ".hpp"]
+        for source in [*headers, *(ROOT / s for s in VERIFY_LINKED)]:
+            (here / source.relative_to(ROOT)).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, here / source.relative_to(ROOT))
+        if mutated is not None:
+            (here / VERIFIED).write_text(mutated)
+        shutil.copy(CHECK / "verify" / "sandbox.cpp", here / "check" / "verify")
+        linked = [str(here / s) for s in VERIFY_LINKED] + [str(o) for o in unchanged]
+        binary = here / "verify_sandbox"
+        built = subprocess.run(
+            [tool("clang++"), "-std=c++17", "-O1", "-g", "-pthread", *flags,
+             str(here / "check" / "verify" / "sandbox.cpp"), *linked, "-o", str(binary)],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        if built.returncode != 0:
+            return who, -1, built.stderr
+        try:
+            done = subprocess.run(
+                [str(binary)], cwd=here, capture_output=True, text=True, check=False, timeout=300
+            )
+        except subprocess.TimeoutExpired:
+            return who, -2, "it ran past 300 s"
+        return who, done.returncode, done.stdout
+
+    planted = {name: mutated for name, (_, mutated) in code_mutants("verify").items()}
+    jobs = [("sandbox", None), *planted.items()]
+    with concurrent.futures.ThreadPoolExecutor(min(len(jobs), len(os.sched_getaffinity(0)))) as pool:
+        results = {who: (code, said) for who, code, said in pool.map(ran, jobs)}
+    code, said = results["sandbox"]
+    print(said, flush=True)
+    if code != 0:
+        sys.exit(f"check/verify/sandbox.cpp failed on {VERIFIED} as it is: no planted bug's catch counts")
+    caught = True
+    for name in planted:
+        code, said = results[name]
+        found = code > 0 and f"check/verify/sandbox.cpp: {CODE_MUTANTS[name].test_verdict}" in said
+        caught = caught and found
+        print(
+            f"  {'pass' if found else 'FAIL'}  planted bug {name}: {'caught' if found else said[-500:]}",
+            flush=True,
+        )
+    if not caught:
+        sys.exit("check/verify/sandbox.cpp passed a bug planted in what it checks (CODE_MUTANTS)")
 
 
 # the cores the suite needs to fail on every planted bug: on two the pool has
@@ -924,10 +1015,11 @@ def check_default_ints() -> None:
 
 
 def check_door() -> None:
-    # every C++ file of ours but the door itself, and the allocation door,
-    # whose malloc is every allocation's
+    # every C++ file of ours but the door itself, the allocation door, whose
+    # malloc is every allocation's, and the sandbox's guest, whose malloc is its
+    # own memory's, which the door gives it (src/sandbox/sandbox.cpp)
     every = [p for p in builder.tracked_under(ROOT / "src") if p.suffix in (".cpp", ".hpp")]
-    sources = [p for p in every if p.name not in ("numpy.hpp", "allocator.cpp")]
+    sources = [p for p in every if p.name not in ("numpy.hpp", "allocator.cpp", "guest.cpp")]
     found = [
         f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
         for path in sources
@@ -1108,12 +1200,16 @@ THREAD_CALLS = re.compile(
     r"|sched_yield|nanosleep|usleep|Sleep|SleepEx|sigaction|sigprocmask|SetConsoleCtrlHandler"
     r"|PyErr_CheckSignals|PyErr_SetInterrupt\w*|notify_one|notify_all)\b"
     r"|\bsignal\s*\(|\braise\s*\(\s*SIG"
+    # and a wait on a descriptor or a child, called (a member's name is no call)
+    r"|(?<![\w.>:])(?:poll|ppoll|waitpid|waitid|wait4)\s*\("
 )
 # the pool itself, and what is still to move into it, each with why it may
 THREAD_CALLS_ALLOWED = {
     "src/platform.hpp": "the operating system's threads, waits and signal masks, for the pool alone",
     "src/parallel.hpp": "the pool",
     "src/gil.hpp": "Interrupt polls for Ctrl-C on the calling thread (PyErr_CheckSignals)",
+    "vendor/wabt/wasm2c/wasm-rt-mem-impl-helper.inc": "wasm2c's lock on a shared memory's growth: the"
+    " guest has none, so it is compiled and never taken",
 }
 # Eigen is vendored unmodified (MPL-2.0, `check` refuses a patch to it) and
 # isn't scanned: its thread pool is compiled only with EIGEN_USE_THREADS,
@@ -1634,7 +1730,9 @@ class PlantedBug(NamedTuple):
     "genmc" (a harness of check/verify/genmc), "trace" (some round's log is
     one the model doesn't allow) or "fuzz" (check/fuzz/parallel.cpp crashes
     or hangs), all three on src/parallel.hpp alone; or "test" (the suite, on
-    a build with it, `scripts test`).
+    a build with it, `scripts test`); or "verify" (check/verify/sandbox.cpp,
+    on src/sandbox/sandbox.cpp alone, built on it, which must print a line naming
+    its test_verdict, the probe that caught it).
     """
 
     caught_by: tuple[str, ...]
@@ -2178,7 +2276,60 @@ CODE_MUTANTS = {
                 "",
             ),
         ),
-        "src/draco.cpp",
+        "src/sandbox/draco.cpp",
+    ),
+    # an encode that takes every type a decode returns, past range_fits' integers
+    "draco_encode_takes_wide_types": PlantedBug(
+        ("test",),
+        (
+            (
+                "std::begin(COMPONENT_DTYPES) + trimkit::DRACO_GLTF_COMPONENTS;",
+                "std::begin(COMPONENT_DTYPES) + trimkit::DRACO_COMPONENTS;",
+            ),
+        ),
+        "src/trimkit.cpp",
+        test_verdict="test_rejects",
+    ),
+    # a meshopt stride past the decoder's 256-byte stack buffer
+    "meshopt_stride_unbounded": PlantedBug(
+        ("test",),
+        (("if (stride < 4 || stride > 256 || stride % 4 != 0) {", "if (stride < 4 || stride % 4 != 0) {"),),
+        "src/trimkit.hpp",
+        test_verdict="test_layouts_breaking_the_rules",
+    ),
+    # a filter undone over indices
+    "meshopt_filter_on_any_mode": PlantedBug(
+        ("test",),
+        (('return "only ATTRIBUTES can have a filter";', "(void)0;"),),
+        "src/trimkit.hpp",
+        test_verdict="test_layouts_breaking_the_rules",
+    ),
+    # -- the sandbox's host (src/sandbox/sandbox.cpp), each caught by its probe in check/verify/sandbox.cpp
+    "guest_reply_read_outside_its_memory": PlantedBug(
+        ("verify",),
+        (
+            (
+                "    if (std::uint64_t{made.at} + made.size > memory->size) {\n"
+                "        throw std::runtime_error(std::string(made.library) +"
+                ' "\'s reply lies outside its memory");\n'
+                "    }\n",
+                "",
+            ),
+        ),
+        "src/sandbox/sandbox.cpp",
+        test_verdict="a reply past its memory",
+    ),
+    "guest_out_of_memory_is_a_crash": PlantedBug(
+        ("verify",),
+        (("        if (ran_out_of_memory) {\n            throw std::bad_alloc();\n        }\n", ""),),
+        "src/sandbox/sandbox.cpp",
+        test_verdict="more memory than a guest counts",
+    ),
+    "guest_buffer_past_4_gb_wraps": PlantedBug(
+        ("verify",),
+        (("    if (std::uint64_t{size} >= GUEST_BYTES) {\n        throw std::bad_alloc();\n    }\n", ""),),
+        "src/sandbox/sandbox.cpp",
+        test_verdict="a buffer past 4 GB",
     ),
 }
 
@@ -2193,8 +2344,9 @@ def code_mutants(checker: str) -> dict[str, tuple[str, str]]:
             if source.count(old) != 1:
                 sys.exit(f"CODE_MUTANTS: {name} no longer applies to {bug.path}")
             source = source.replace(old, new)
-        unknown = set(bug.caught_by) - {"genmc", "trace", "fuzz", "test"}
-        if unknown or (bug.path != "src/parallel.hpp" and bug.caught_by != ("test",)):
+        unknown = set(bug.caught_by) - {"genmc", "trace", "fuzz", "test", "verify"}
+        verified = bug.path == VERIFIED and bug.caught_by == ("verify",) and bug.test_verdict
+        if unknown or (bug.path != "src/parallel.hpp" and bug.caught_by != ("test",) and not verified):
             sys.exit(f"CODE_MUTANTS: {name} can't be caught by {bug.caught_by}")
         if ("fuzz" in bug.caught_by) != bool(bug.fuzz_verdict):
             sys.exit(f"CODE_MUTANTS: {name} must name its fuzz_verdict exactly when the fuzzer catches it")
@@ -2590,6 +2742,129 @@ def shader(write: bool) -> None:
         sys.exit("src/vulkan/spirv.hpp drifted from src/vulkan/*.comp; run `uv run scripts generate`")
 
 
+# The sandbox's guest (src/sandbox/sandbox.hpp): its runtime
+# (src/sandbox/guest.cpp) and every part trimkit.toml marks `guest`, compiled
+# by the image's wasi-sdk, then translated to C by its wasm2c, into
+# src/sandbox/generated/, which git never holds. Every build compiles that C
+# and src/sandbox/sandbox.cpp runs it. It's built again whenever what makes it
+# changes (`guest_inputs`), before any command that reads the sources, in the
+# image; CI builds it once and hands it to every wheel job, and every sdist
+# carries it
+SANDBOX = ROOT / "src" / "sandbox"
+WASI_SDK = Path("/opt/wasi-sdk")
+WABT = Path("/opt/wabt")
+GENERATED = builder.GENERATED
+# WebAssembly's 32 bits, with SIMD (which wasm2c's C does with SIMDe: without
+# it draco decodes 40% slower), and no exceptions: what can't be thrown is the
+# guest's trap (src/sandbox/guest.cpp)
+GUEST_COMPILE = (
+    "--target=wasm32-wasip1",
+    "-std=c++17",
+    "-O3",
+    "-DNDEBUG",
+    "-fno-exceptions",
+    "-msimd128",
+    "-mbulk-memory",
+    "-mnontrapping-fptoint",
+    "-msign-ext",
+    "-flto",
+)
+# a reactor, its entry points exported and nothing run at start; at most 4 GB,
+# all a guest of 32 bits addresses, and a stack of 1 MB in its own memory
+GUEST_LINK = (
+    "-mexec-model=reactor",
+    "-Wl,--gc-sections",
+    "-Wl,--strip-all",
+    "-Wl,--max-memory=4294967296",
+    "-Wl,-z,stack-size=1048576",
+)
+
+
+def guest_inputs() -> str:
+    """
+    A digest of everything the guest's C is made from: the sources of the
+    parts trimkit.toml marks `guest`, src/sandbox/guest.cpp and what of ours
+    they include, every tracked file under their upstreams' include directories,
+    the flags, and the image that pins the toolchain. Its C says the digest it
+    was made from.
+    """
+    parts = [part for part in MANIFEST.parts.values() if part.guest]
+    directories = [ROOT / d for part in parts for u in part.upstreams for d in u.include]
+    files = {p for p in builder.tracked() if any(p.is_relative_to(d) for d in directories)}
+    files |= {u for part in parts for upstream in part.upstreams for u in upstream.compiled}
+    files.add(DOCKER / "Dockerfile")
+    pending = [part.source for part in parts if part.source is not None] + [SANDBOX / "guest.cpp"]
+    while pending:
+        source = pending.pop()
+        if source.is_file() and source not in files:
+            files.add(source)
+            included = re.findall(r'#include "([^"]+)"', source.read_text())
+            pending += [source.parent / name for name in included]
+    digest = hashlib.sha256(repr((GUEST_COMPILE, GUEST_LINK)).encode())
+    for path in sorted(files - builder.generated()):
+        digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def guest_stamp(inputs: str) -> str:
+    return f"/* the sandbox's guest, made by `uv run scripts guest` from inputs {inputs} */\n"
+
+
+def guest_current() -> bool:
+    # whether src/sandbox/generated/ holds the guest the sources make now
+    made = GENERATED / "guest.c"
+    if not made.is_file() or not (GENERATED / "guest.h").is_file():
+        return False
+    with made.open() as file:
+        return file.readline() == guest_stamp(guest_inputs())
+
+
+def guest() -> None:
+    """
+    Build the guest from the parts trimkit.toml marks `guest` and src/sandbox/guest.cpp,
+    translate it with wasm2c, and write src/sandbox/generated/guest.{c,h}, each headed
+    by the digest of what made it.
+    """
+    clang = WASI_SDK / "bin" / "clang++"
+    if not clang.exists():
+        sys.exit(f"{clang} is missing: the guest is built in the image (scripts/docker/Dockerfile)")
+    parts = [part for part in MANIFEST.parts.values() if part.guest]
+    upstreams = list({u.name: u for part in parts for u in part.upstreams}.values())
+    headers = [w for u in upstreams for d in u.include for w in ("-isystem", str(ROOT / d))]
+    headers += [f"-D{name}" for u in upstreams for name in u.defines]
+    vendored = [s for u in upstreams for s in u.compiled]
+    ours = [part.source for part in parts if part.source is not None] + [SANDBOX / "guest.cpp"]
+    warned = [*builder.WARNINGS.compile, *builder.STRICT.compile]
+    stamp = guest_stamp(guest_inputs())
+    with tempfile.TemporaryDirectory() as fresh:
+        built = Path(fresh)
+
+        def compile_one(job: tuple[int, Path]) -> Path:
+            index, source = job
+            out = built / f"{index:04d}-{source.stem}.o"
+            quiet = ["-w"] if source in vendored else warned
+            ours = f"-I{ROOT / 'src'}"
+            run(clang, *GUEST_COMPILE, *quiet, ours, *headers, "-c", source, "-o", out, capture=True)
+            return out
+
+        with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+            objects = list(pool.map(compile_one, enumerate([*vendored, *ours])))
+        module = built / "guest.wasm"
+        run(clang, *GUEST_COMPILE, *GUEST_LINK, *objects, "-o", module, capture=True)
+        run(WABT / "bin" / "wasm2c", module, "--module-name=guest", "-o", built / "guest.c", capture=True)
+        GENERATED.mkdir(exist_ok=True)
+        # the header first, then the C that names it, so a half-written
+        # guest is never current
+        for name in ("guest.h", "guest.c"):
+            (GENERATED / name).write_text(stamp + (built / name).read_text())
+
+
+def cmd_guest(args) -> None:
+    # the sandbox's guest, built when src/sandbox/generated/ isn't what the sources make
+    if not guest_current():
+        guest()
+
+
 def cmd_shader(args) -> None:
     shader(write=False)
 
@@ -2689,7 +2964,10 @@ def docker_cores(cores: int) -> list[str]:
 # builds it, and `outdated` only asks the upstreams
 ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro"}
 SANITIZED = {"asan", "tsan", "fuzz"}
-WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format"}
+WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
+# what never reads the guest's C (src/sandbox/generated/): every other command has it
+# built first when the sources have moved on from it (`guest`)
+WITHOUT_GUEST = {"guest", "image", "lock", "outdated", "update", "format", "clang_format", "ruff", "actions"}
 
 
 def cmd_image(args) -> None:
@@ -2777,6 +3055,7 @@ def main() -> None:
         "model": "check the pool's protocol in check/verify/tla with TLC, and that each mutation is caught",
         "fuzz": "every fuzzer, native then Atheris, --seconds each",
         "generate": "regenerate the shaders' SPIR-V, the stubs, the README API summary and golden.json",
+        "guest": "build the sandbox's guest as C in src/sandbox/generated/, as every command does first",
         "patch": "write vendor/patches/ from the //// TRIMKIT PATCH blocks in vendor/",
         "update": "move every upstream and dependency to its newest",
         "format": "format our C++ with the pinned clang-format",
@@ -2834,6 +3113,11 @@ def main() -> None:
     # the command and its own options, as given, for `in_image` to pass on
     args.given = argv[argv.index(args.command) :]
     try:
+        if args.command not in WITHOUT_GUEST and not guest_current():
+            if args.inside:
+                sys.exit("src/sandbox/generated/ isn't what the sources make: run `uv run scripts guest`")
+            # built in the image, the one place with its toolchain
+            in_image(argparse.Namespace(**{**vars(args), "command": "guest", "given": ["guest"]}))
         if args.command not in ON_HOST and not args.inside:
             in_image(args)
         else:

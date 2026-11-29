@@ -569,29 +569,37 @@ def test_enums_are_int_enums_named_for_their_function():
                 assert member == int(member)
             prefix = re.match(r"[A-Z][a-z]+", family.__name__)[0].lower()
             assert [f for f in functions if f == prefix or f.startswith(prefix + "_")], family
-    assert sorted(found) == ["DracoKind", "SvgKind", "TriangulateEngine"]
+    assert sorted(found) == ["DracoKind", "MeshoptFilter", "MeshoptMode", "SvgKind", "TriangulateEngine"]
     assert int(exchange.SvgKind.CUBIC) == 2
     assert int(trimkit.TriangulateEngine.CDT) == 1
     assert exchange.SvgSegment.fields["kind"][0] == np.uint8
 
 
 def test_draco_refuses_only_big_endian():
-    # on a big-endian machine both draco calls refuse before reading anything
-    # (every value would come out byte-swapped); anywhere else they work
+    # on a big-endian machine every draco and meshopt call refuses before
+    # reading anything (every value would come out byte-swapped); anywhere
+    # else they work
     vertices, faces = box()
     kind = np.array([trimkit.exchange.DracoKind.POSITION], dtype=np.int64)
     position = [vertices.astype(np.float32)]
+    rows = np.zeros((4, 4), np.uint8)
+    attributes = np.array([trimkit.exchange.MeshoptMode.ATTRIBUTES], dtype=np.int64)
     if LITTLE_ENDIAN:
         buffer = trimkit.exchange.draco_encode(faces, position, kind)
-        assert len(
-            trimkit.exchange.draco_decode(np.frombuffer(buffer, np.uint8), np.array([0], dtype=np.int64))[0]
-        ) == len(faces)
+        assert len(trimkit.exchange.draco_decode([buffer])[0][0]) == len(faces)
+        [encoded] = trimkit.exchange.meshopt_encode([rows], attributes)
+        [view] = trimkit.exchange.meshopt_decode([encoded], np.array([[4, 4, 0, 0]], dtype=np.int64))
+        assert np.array_equal(view, rows)
         return
-    message = "draco reads and writes only little-endian data, and this machine is big-endian"
-    with pytest.raises(NotImplementedError, match=message):
-        trimkit.exchange.draco_encode(faces, position, kind)
-    with pytest.raises(NotImplementedError, match=message):
-        trimkit.exchange.draco_decode(np.zeros(8, np.uint8), np.array([0], dtype=np.int64))
+    for format_name, refused in (
+        ("draco", lambda: trimkit.exchange.draco_encode(faces, position, kind)),
+        ("draco", lambda: trimkit.exchange.draco_decode([np.zeros(8, np.uint8)])),
+        ("meshopt", lambda: trimkit.exchange.meshopt_encode([rows], attributes)),
+        ("meshopt", lambda: trimkit.exchange.meshopt_decode([b""], np.array([[4, 4, 0, 0]], dtype=np.int64))),
+    ):
+        message = f"{format_name} reads and writes only little-endian data, and this machine is big-endian"
+        with pytest.raises(NotImplementedError, match=message):
+            refused()
 
 
 def _public(name: str):
@@ -642,7 +650,13 @@ def test_docs_name_everything():
         and (not callable(getattr(trimkit, name)) or isinstance(getattr(trimkit, name), types.GenericAlias))
     ]
     assert sorted(_attributes(trimkit.__doc__)) == sorted([*plain, "__version__"])
-    assert _attributes(trimkit.exchange.__doc__) == ["DracoKind", "SvgKind", "SvgSegment"]
+    assert _attributes(trimkit.exchange.__doc__) == [
+        "DracoKind",
+        "MeshoptMode",
+        "MeshoptFilter",
+        "SvgKind",
+        "SvgSegment",
+    ]
     families = [
         v
         for module in (trimkit, trimkit.exchange)

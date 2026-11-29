@@ -43,6 +43,11 @@
 #   fuzz               libFuzzer harnesses check/fuzz/HARNESS.cpp, linked with
 #                      the part's unit, the very object the extension links
 #   seeds              a program check/fuzz/SEEDS.cpp writing seeds for harness NAME
+#   guest              true for a sandboxed library (src/sandbox/sandbox.hpp):
+#                      its unit, src/sandbox/NAME.cpp, is compiled into the
+#                      sandbox's guest by `uv run scripts guest`, never into
+#                      the module, and natively only for its fuzz harnesses
+#                      and the checks of our code
 #
 # [extension], the one extension, the package `trimkit` itself:
 #   budget             the most bytes it may be stripped in a wheel, about
@@ -193,7 +198,7 @@ include = ["vendor/dragonbox/include/dragonbox"]
 repo = "google/draco"
 ref = "main"
 commit = "80bd29bb2c2badfada765dfd4c6de571e5fe8273"
-tree_sha256 = "2e13c81da506788877569ecc250e15d6b82aadcebfbe957e083321ff96623693"
+tree_sha256 = "3d8d2e645bcb3e8e43d368ea4b528d9ea44c4dfb43f60641901af707e6108b01"
 spdx = "Apache-2.0"
 # its LICENSE is the bare Apache text: this is the notice its sources carry
 copyright = "Copyright 2016 The Draco Authors"
@@ -202,6 +207,9 @@ sources = ["vendor/draco/src/draco/**/*.cc"]
 include = ["vendor/draco/src", "src/config"]
 
 [upstream.draco.patches]
+"draco-no-edgebreaker-encoder.patch" = "6e4c7e68902469fb329db9e82d63c5a0eda947d1e8ff95303d7e2a4f6d288db3"
+"draco-no-iostream.patch" = "2461de333d5377c9a62abbc1335781f86eb1f221f26c728d902510cd7592130f"
+"draco-one-probability-sort.patch" = "b20bb19e18b6aad1f368105d7d4241a69e01b4cb04a838890273c174d0dd3143"
 "draco-symbol-encoding.patch" = "7d3c5269e41ecbf423711171411be8d71407b1344e5f843e9f91e2c7b8f6489a"
 
 [upstream.tinybvh]
@@ -242,12 +250,55 @@ include = ["vendor/vulkan_headers/include"]
 repo = "zeux/meshoptimizer"
 ref = "v1.3"
 commit = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"
-tree_sha256 = "488aba68059ba92d2aab5d022d7f7209ee75a1829e831276bd79dff1c0bace8a"
+tree_sha256 = "deca51de1e541521b7da6a2a662c3a891b69cb734d7bad9291100279ea354266"
 spdx = "MIT"
-# only the simplifier: it needs nothing else from the library
-keep = ["LICENSE.md", "src/simplifier.cpp"]
-sources = ["vendor/meshoptimizer/src/simplifier.cpp"]
+# the simplifier, and the vertex and index codecs and filters of glTF's
+# EXT_meshopt_compression: they need nothing else from the library
+keep = ["LICENSE.md", "src/simplifier.cpp", "src/vertexcodec.cpp", "src/indexcodec.cpp", "src/vertexfilter.cpp"]
+sources = [
+    "vendor/meshoptimizer/src/simplifier.cpp",
+    "vendor/meshoptimizer/src/vertexcodec.cpp",
+    "vendor/meshoptimizer/src/indexcodec.cpp",
+    "vendor/meshoptimizer/src/vertexfilter.cpp",
+]
 include = ["vendor/meshoptimizer/src"]
+
+# wasm2c's runtime alone, which the C it writes of the guest calls: memory,
+# traps and the call stack's depth. The guest's C
+# (src/sandbox/generated/guest.c) and our memory unit (src/sandbox/memory.c,
+# its allocations through the door) are compiled with it
+[upstream.wabt]
+repo = "WebAssembly/wabt"
+ref = "1.0.42"
+commit = "ff0ef7e0009402740c805a9744c09b05be063e48"
+tree_sha256 = "57d80d71c611bc48aa4e35f27aebedcda11157a3fd63c1ffaa3e3b44a5b4e0b6"
+spdx = "Apache-2.0"
+# its LICENSE is the bare Apache text: this is the notice its sources carry
+copyright = "Copyright 2018 WebAssembly Community Group participants"
+# the unwinding runtime's unit, which no header of its name brings
+keep = ["LICENSE", "wasm2c/wasm-rt-exceptions-impl.c"]
+requires = ["simde"]
+sources = [
+    "src/sandbox/generated/guest.c",
+    "src/sandbox/memory.c",
+    "vendor/wabt/wasm2c/wasm-rt-impl.c",
+    "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
+]
+include = ["vendor/wabt/wasm2c", "src/sandbox/generated"]
+
+[upstream.wabt.defines]
+"WASM_RT_USE_MMAP=0" = "memory from the allocation door, grown as asked, never a reservation the door can't see"
+"WASM_RT_MEMCHECK_BOUNDS_CHECK=1" = "every access checked in code: no signal handler in Python's process"
+
+# WebAssembly's SIMD in portable C, which wasm2c's C of the guest uses
+[upstream.simde]
+repo = "simd-everywhere/simde"
+ref = "v0.8.2"
+commit = "71fd833d9666141edcd1d3c109a80e228303d8d7"
+tree_sha256 = "0bfe6088d61da2b780415833608221eeeff3a08a4de307053d8087047923a2d9"
+spdx = "MIT"
+keep = ["COPYING"]
+include = ["vendor/simde"]
 
 # collision and distance between meshes: coal's BVH traversal and GJK/EPA,
 # only what our binding reaches. The one Boost.Math constant and Boost.Assert
@@ -341,11 +392,13 @@ fuzz = ["vhacd"]
 upstreams = ["xatlas"]
 fuzz = ["xatlas"]
 
+# sandboxed: src/sandbox/draco.cpp runs inside the guest
 [part.draco]
 upstreams = ["draco"]
 fuzz = ["draco", "draco_roundtrip"]
 # our binding only writes sequential buffers, but most exporters write edgebreaker
 seeds = "draco_seeds"
+guest = true
 
 [part.svg]
 upstreams = ["fast_float", "dragonbox"]
@@ -353,7 +406,14 @@ fuzz = ["svgpath", "svgpath_format"]
 
 [part.meshoptimizer]
 upstreams = ["meshoptimizer"]
-fuzz = ["meshoptimizer"]
+fuzz = ["meshoptimizer", "meshoptimizer_codec"]
+
+# the sandbox's host (src/sandbox/sandbox.hpp): the guest as the C wasm2c
+# made of it (src/sandbox/generated/, built by `uv run scripts guest`), its
+# runtime, and each call run in a fresh instance
+[part.sandbox]
+upstreams = ["wabt", "simde"]
+fuzz = []
 
 [part.collision]
 upstreams = ["coal", "eigen"]

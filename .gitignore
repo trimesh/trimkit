@@ -21,3 +21,5 @@ oom-*
 timeout-*
 leak-*
 *.profraw
+# the sandbox's guest as C, built from its sources by `uv run scripts guest`
+src/sandbox/generated/

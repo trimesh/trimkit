@@ -1,5 +1,6 @@
-// Quadric edge-collapse simplification with zeux/meshoptimizer.
-// Python-free (trimkit.hpp).
+// zeux/meshoptimizer: quadric edge-collapse simplification, and glTF's
+// EXT_meshopt_compression with its codecs and filters. Python-free
+// (trimkit.hpp).
 //
 // meshoptimizer reads float32 positions and uint32 indices, so the input is
 // converted first (see `float32_positions`). Its simplifier only removes
@@ -16,6 +17,10 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 void trimkit::simplify_mesh(const double* vertices, std::size_t vertex_count, const std::vector<std::uint32_t>& indices,
@@ -67,4 +72,120 @@ void trimkit::simplify_mesh(const double* vertices, std::size_t vertex_count, co
     for (std::size_t i = 0; i < vertex_sources->size(); i++) {
         std::copy_n(vertices + (3 * (*vertex_sources)[i]), 3, output_vertices->data() + (3 * i));
     }
+}
+
+// -- EXT_meshopt_compression ----------------------------------------------------
+//
+// Each bufferView is one call of meshoptimizer's decoder for its mode, then
+// its filter's in place. Its layout was checked first (meshopt_layout_refusal,
+// trimkit.hpp): the decoders read only the buffer they are handed, and were
+// written for untrusted files, but check none of the layout themselves
+
+const char* trimkit::meshopt_decode_view(const std::uint8_t* buffer, std::size_t size, const MeshoptLayout& layout,
+                                         std::uint8_t* view) noexcept {
+    const auto count = static_cast<std::size_t>(layout.count);
+    const auto stride = static_cast<std::size_t>(layout.stride);
+    int failed = 0;
+    switch (static_cast<MeshoptMode>(layout.mode)) {
+        case MeshoptMode::ATTRIBUTES:
+            failed = meshopt_decodeVertexBuffer(view, count, stride, buffer, size);
+            break;
+        case MeshoptMode::TRIANGLES:
+            failed = meshopt_decodeIndexBuffer(view, count, stride, buffer, size);
+            break;
+        case MeshoptMode::INDICES:
+            failed = meshopt_decodeIndexSequence(view, count, stride, buffer, size);
+            break;
+    }
+    // what each decoder's codes mean (meshoptimizer.h)
+    if (failed == -1) {
+        return "its bytes are not a meshopt stream of its mode, or of a version this decoder reads";
+    }
+    if (failed == -2) {
+        return "its bytes end before the stream does";
+    }
+    if (failed != 0) {
+        return "its bytes are not a meshopt stream: data is left after it";
+    }
+    switch (static_cast<MeshoptFilter>(layout.filter)) {
+        case MeshoptFilter::NONE:
+            break;
+        case MeshoptFilter::OCTAHEDRAL:
+            meshopt_decodeFilterOct(view, count, stride);
+            break;
+        case MeshoptFilter::QUATERNION:
+            meshopt_decodeFilterQuat(view, count, stride);
+            break;
+        case MeshoptFilter::EXPONENTIAL:
+            meshopt_decodeFilterExp(view, count, stride);
+            break;
+        case MeshoptFilter::COLOR:
+            meshopt_decodeFilterColor(view, count, stride);
+            break;
+    }
+    return nullptr;
+}
+
+std::string trimkit::meshopt_encode_view(const std::uint8_t* view, std::size_t count, std::size_t stride,
+                                         MeshoptMode mode, std::vector<std::uint8_t>* encoded) {
+    // in 64 bits, whatever a size_t is
+    const MeshoptLayout layout{static_cast<std::int64_t>(std::min<std::uint64_t>(count, INT64_MAX)),
+                               static_cast<std::int64_t>(std::min<std::uint64_t>(stride, INT64_MAX)),
+                               static_cast<std::int64_t>(mode), static_cast<std::int64_t>(MeshoptFilter::NONE)};
+    encoded->clear();
+    if (const char* refusal = meshopt_layout_refusal(layout)) {
+        return refusal;
+    }
+    if (mode == MeshoptMode::ATTRIBUTES) {
+        encoded->resize(meshopt_encodeVertexBufferBound(count, stride));
+        // the level is ignored at version 0, and the version is passed here,
+        // never set with meshopt_encodeVertexVersion, a global two calls would race on
+        encoded->resize(meshopt_encodeVertexBufferLevel(encoded->data(), encoded->size(), view, count, stride, 2, 0));
+        // 0 only past the bound it gave: a bug of meshoptimizer's
+        if (encoded->empty()) {
+            throw std::runtime_error("meshoptimizer's encoder wrote past its own bound");
+        }
+        return "";
+    }
+    // the index encoders take uint32, and a view of bytes is only 1-aligned
+    std::vector<std::uint32_t> indices(count);
+    std::uint32_t largest = 0;
+    for (std::size_t i = 0; i < count; i++) {
+        std::uint32_t index = 0;
+        if (stride == 2) {
+            std::uint16_t narrow = 0;
+            std::memcpy(&narrow, view + (2 * i), 2);
+            index = narrow;
+        } else {
+            std::memcpy(&index, view + (4 * i), 4);
+        }
+        indices[i] = index;
+        largest = std::max(largest, index);
+    }
+    // the bound only grows with the vertex count, so one past the largest
+    // index, as many as a size_t counts, is always enough
+    const std::size_t vertices = static_cast<std::size_t>(
+        std::min<std::uint64_t>(count == 0 ? 0 : std::uint64_t{largest} + 1, std::numeric_limits<std::size_t>::max()));
+    if (mode == MeshoptMode::TRIANGLES) {
+        encoded->resize(meshopt_encodeIndexBufferBound(count, vertices));
+        encoded->resize(meshopt_encodeIndexBuffer(encoded->data(), encoded->size(), indices.data(), count));
+    } else {
+        encoded->resize(meshopt_encodeIndexSequenceBound(count, vertices));
+        encoded->resize(meshopt_encodeIndexSequence(encoded->data(), encoded->size(), indices.data(), count));
+        // the sequence codec zigzags each index's 32-bit difference from a
+        // baseline into 32 bits with a flag: a jump of 2**30 or more either
+        // way loses its top bit, and it says nothing, so it is read back
+        std::vector<std::uint32_t> back(count);
+        if (meshopt_decodeIndexSequence(back.data(), count, 4, encoded->data(), encoded->size()) != 0 ||
+            back != indices) {
+            encoded->clear();
+            return "INDICES with a jump of 2**30 or more, as 32-bit differences, can't be encoded: meshopt's "
+                   "codec loses its top bit";
+        }
+    }
+    // every encoder writes at least its header, and 0 only past its bound
+    if (encoded->empty()) {
+        throw std::runtime_error("meshoptimizer's encoder wrote past its own bound");
+    }
+    return "";
 }

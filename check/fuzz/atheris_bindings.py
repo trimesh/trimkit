@@ -139,14 +139,38 @@ def case_draco_encode(data: atheris.FuzzedDataProvider):
         np.array([trimkit.exchange.DracoKind.POSITION], dtype=np.int64),
         quantization_bits=data.ConsumeIntInRange(-1, 31) if data.ConsumeBool() else None,
     )
-    result = trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))
-    assert result[0].shape[1:] == (3,)
-    return result
+    [(faces, by_id)] = trimkit.exchange.draco_decode([buffer])
+    assert faces.shape[1:] == (3,) and sorted(by_id) == [0]
+    return faces, by_id
 
 
 def case_draco_decode(data: atheris.FuzzedDataProvider):
-    wanted = np.array(data.ConsumeIntListInRange(data.ConsumeIntInRange(0, 3), -1, 3), dtype=np.int64)
-    result = trimkit.exchange.draco_decode(data.ConsumeBytes(400), wanted)
+    count = data.ConsumeIntInRange(0, 3)
+    result = trimkit.exchange.draco_decode([data.ConsumeBytes(400) for _ in range(count)])
+    assert len(result) == count
+    return result
+
+
+def case_meshopt_encode(data: atheris.FuzzedDataProvider):
+    mode = data.ConsumeIntInRange(-1, 3)
+    stride = data.ConsumeIntInRange(0, 260)
+    rows = np.frombuffer(data.ConsumeBytes(stride * data.ConsumeIntInRange(0, 50)), np.uint8)
+    view = (
+        rows[: len(rows) - len(rows) % stride].reshape(-1, stride) if stride else np.zeros((0, 0), np.uint8)
+    )
+    [buffer] = trimkit.exchange.meshopt_encode([view], np.array([mode], dtype=np.int64))
+    [back] = trimkit.exchange.meshopt_decode(
+        [buffer], np.array([[len(view), stride, mode, 0]], dtype=np.int64)
+    )
+    assert back.shape == view.shape
+    return back
+
+
+def case_meshopt_decode(data: atheris.FuzzedDataProvider):
+    layout = [data.ConsumeIntInRange(-1, 600), data.ConsumeIntInRange(-1, 260)]
+    layout += [data.ConsumeIntInRange(-1, 3), data.ConsumeIntInRange(-1, 5)]
+    result = trimkit.exchange.meshopt_decode([data.ConsumeBytes(400)], np.array([layout], dtype=np.int64))
+    assert result[0].shape == tuple(layout[:2])
     return result
 
 
@@ -332,6 +356,8 @@ FUZZED = {
     "parametrize": case_xatlas,
     "exchange.draco_encode": case_draco_encode,
     "exchange.draco_decode": case_draco_decode,
+    "exchange.meshopt_encode": case_meshopt_encode,
+    "exchange.meshopt_decode": case_meshopt_decode,
     "RayScene": case_instances,
     "RayScene.boxes": case_instances,
     "RayScene.intersect": case_rays,

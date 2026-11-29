@@ -6,6 +6,7 @@
 #pragma once
 
 #include "parallel.hpp"
+#include "sandbox/draco.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -47,10 +48,6 @@ static_assert(COORDINATE_LIMIT == 1e30, "COORDINATE_LIMIT_TEXT names the limit")
 // int64 arguments narrowed in one place, compared before they are cast, so a
 // 32-bit size_t never wraps one into range (2**32 read as 0 on win32)
 //
-// whether `value` is in [0, bound)
-constexpr bool indexes(std::int64_t value, std::uint64_t bound) {
-    return value >= 0 && static_cast<std::uint64_t>(value) < bound;
-}
 // `value` as a size_t, for an argument that bounds how much is wanted: any
 // more than a size_t holds is as much as there can be
 constexpr std::size_t at_most(std::int64_t value) {
@@ -256,8 +253,6 @@ inline void ray_row(const RayVectors& rays, std::size_t i, double* row) {
     }
 }
 
-// -- The pool door: every part's threads ---------------------------------------
-
 // a part's loop that stopped at its Stop (Ctrl-C, or the interpreter's exit):
 // its answer is incomplete, and src/trimkit.cpp raises instead (gil.hpp)
 struct Stopped {};
@@ -453,6 +448,102 @@ void simplify_mesh(const double* vertices, std::size_t vertex_count, const std::
                    std::vector<double>* output_vertices, std::vector<std::int64_t>* output_faces,
                    std::vector<std::int64_t>* vertex_sources);
 
+// meshoptimizer.cpp: glTF's EXT_meshopt_compression
+//
+// One bufferView at a time. A layout is the extension's count, byteStride,
+// mode and filter, in that order, and decodes to exactly count * byteStride
+// bytes. The codecs and filters are meshoptimizer's own; their asserts are
+// compiled out, so the layout's rules are checked here, before any bytes are
+// read
+enum class MeshoptMode : std::uint8_t { ATTRIBUTES, TRIANGLES, INDICES };
+constexpr std::size_t MESHOPT_MODES = 3;
+enum class MeshoptFilter : std::uint8_t { NONE, OCTAHEDRAL, QUATERNION, EXPONENTIAL, COLOR };
+constexpr std::size_t MESHOPT_FILTERS = 5;
+struct MeshoptLayout {
+    std::int64_t count;
+    std::int64_t stride;
+    std::int64_t mode;    // a MeshoptMode
+    std::int64_t filter;  // a MeshoptFilter
+};
+
+// Why a bufferView of `layout` can't be decoded or encoded, or nullptr when it
+// can, in which case count * stride bytes fit a size_t. A decoder reads only
+// the buffer it is handed and writes only count * stride bytes, but it checks
+// none of the layout itself: a stride over 256 would overflow its stack, so
+// the extension's rules are the one guard, and they come first
+inline const char* meshopt_layout_refusal(const MeshoptLayout& layout) noexcept {
+    if (!indexes(layout.mode, MESHOPT_MODES)) {
+        return "its mode is not a MeshoptMode";
+    }
+    if (!indexes(layout.filter, MESHOPT_FILTERS)) {
+        return "its filter is not a MeshoptFilter";
+    }
+    if (layout.count < 0) {
+        return "its count must be at least 0";
+    }
+    const auto mode = static_cast<MeshoptMode>(layout.mode);
+    const auto filter = static_cast<MeshoptFilter>(layout.filter);
+    const std::int64_t stride = layout.stride;
+    switch (mode) {
+        case MeshoptMode::ATTRIBUTES:
+            if (stride < 4 || stride > 256 || stride % 4 != 0) {
+                return "ATTRIBUTES needs a byteStride that is a multiple of 4, from 4 to 256";
+            }
+            break;
+        case MeshoptMode::TRIANGLES:
+            if (layout.count % 3 != 0) {
+                return "TRIANGLES needs a count that is a multiple of 3";
+            }
+            [[fallthrough]];
+        case MeshoptMode::INDICES:
+            if (stride != 2 && stride != 4) {
+                return "TRIANGLES and INDICES need a byteStride of 2 or 4";
+            }
+            break;
+    }
+    if (filter != MeshoptFilter::NONE && mode != MeshoptMode::ATTRIBUTES) {
+        return "only ATTRIBUTES can have a filter";
+    }
+    switch (filter) {
+        case MeshoptFilter::NONE:
+        case MeshoptFilter::EXPONENTIAL:  // any multiple of 4, as ATTRIBUTES is
+            break;
+        case MeshoptFilter::OCTAHEDRAL:
+            if (stride != 4 && stride != 8) {
+                return "OCTAHEDRAL needs a byteStride of 4 or 8";
+            }
+            break;
+        case MeshoptFilter::QUATERNION:
+            if (stride != 8) {
+                return "QUATERNION needs a byteStride of 8";
+            }
+            break;
+        case MeshoptFilter::COLOR:
+            if (stride != 4 && stride != 8) {
+                return "COLOR needs a byteStride of 4 or 8";
+            }
+            break;
+    }
+    // compared before multiplying, so it can't wrap (a 32-bit size_t too)
+    if (static_cast<std::uint64_t>(layout.count) >
+        std::numeric_limits<std::size_t>::max() / static_cast<std::uint64_t>(stride)) {
+        return "its count * byteStride bytes are more than any memory holds";
+    }
+    return nullptr;
+}
+// `size` bytes of `buffer` decoded into `view`, the count * stride bytes of an
+// accepted `layout`, and its filter undone in place: nullptr, or why the
+// bytes aren't that bufferView. Writes nothing past the view
+const char* meshopt_decode_view(const std::uint8_t* buffer, std::size_t size, const MeshoptLayout& layout,
+                                std::uint8_t* view) noexcept;
+// `count` rows of `stride` bytes encoded as `mode`, unfiltered, into
+// `encoded`: the vertex codec at version 0, as EXT_meshopt_compression
+// requires, and the index codecs at their default. Returns why it can't be,
+// or nothing: a layout meshopt_layout_refuses, or INDICES it can't encode.
+// RuntimeError if meshoptimizer writes past the bound it gave
+std::string meshopt_encode_view(const std::uint8_t* view, std::size_t count, std::size_t stride, MeshoptMode mode,
+                                std::vector<std::uint8_t>* encoded);
+
 // xatlas.cpp: a mesh cut into charts packed into a UV atlas: each output
 // vertex's input vertex, the output faces (3 a triangle), and its uv in the
 // unit square (2 a vertex). Polls `stop` (Stopped once it says to stop), and
@@ -473,32 +564,6 @@ std::vector<ConvexHullMesh> decompose_mesh(const double* vertices, std::size_t v
                                            const std::vector<std::uint32_t>& triangles, std::int64_t maximum_hulls,
                                            std::int64_t maximum_vertices, std::int64_t resolution, double maximum_error,
                                            const parallel::Stop& stop);
-
-// draco.cpp: a glTF draco buffer, encoded sequentially so draco keeps the
-// vertex order, and decoded once. A component is a glTF accessor's type, and
-// a kind a DracoKind value, each in this order. Refuses what draco can't
-// encode, and a buffer whose faces or attributes name values it doesn't hold
-enum class DracoComponent : std::uint8_t { INT8, UINT8, INT16, UINT16, INT32, UINT32, FLOAT32 };
-constexpr std::size_t DRACO_COMPONENTS = 7;
-// the bytes a value of each DracoComponent takes, in its order
-constexpr std::size_t DRACO_COMPONENT_BYTES[DRACO_COMPONENTS] = {1, 1, 2, 2, 4, 4, 4};
-constexpr std::size_t DRACO_KINDS = 5;  // POSITION, NORMAL, TEXCOORD, COLOR, GENERIC
-struct DracoAttributeInput {
-    const void* data;  // `count` rows of `components` values, tightly packed
-    DracoComponent component;
-    std::size_t components;
-};
-struct DracoAttributeOutput {
-    std::vector<std::uint8_t> values;  // one row of `components` a point, tightly packed
-    DracoComponent component = DracoComponent::UINT8;
-    std::size_t components = 0;
-};
-// `bits` none for each kind's default quantization
-std::vector<char> draco_encode_mesh(const std::vector<std::uint32_t>& triangles, std::size_t count,
-                                    const std::vector<DracoAttributeInput>& attributes,
-                                    const std::vector<std::int64_t>& kinds, std::optional<std::int64_t> bits);
-void draco_decode_mesh(const std::uint8_t* buffer, std::size_t size, const std::vector<std::int64_t>& ids,
-                       std::vector<std::int64_t>* faces, std::vector<DracoAttributeOutput>* attributes);
 
 // collision.cpp: meshes built once into coal's hierarchies (and a convex
 // shape for each declared convex), then placed rigidly by each query's own

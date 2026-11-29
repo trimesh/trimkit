@@ -38,16 +38,23 @@ def primitive(n: int = 1000, seed: int = 0):
     return faces, attributes, kinds, names
 
 
+def decode_one(buffer):
+    """The one mesh of a one-buffer call: its faces and attributes by id."""
+    [(faces, attributes)] = trimkit.exchange.draco_decode([buffer])
+    return faces, attributes
+
+
 def test_round_trip():
     faces, attributes, kinds, names = primitive()
     buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
     assert isinstance(buffer, bytes)
-    # draco attribute i is attributes[i]
-    decoded_faces, decoded = trimkit.exchange.draco_decode(buffer, np.arange(len(attributes), dtype=np.int64))
+    # draco attribute i is attributes[i], and every one comes back, by its id
+    decoded_faces, by_id = decode_one(buffer)
+    assert isinstance(by_id, dict) and sorted(by_id) == list(range(len(attributes)))
+    decoded = [by_id[i] for i in range(len(attributes))]
     # order and count are kept exactly, so accessors written before encoding
     # stay valid and the decoded vertices line up with the source
     assert np.array_equal(decoded_faces, faces)
-    assert isinstance(decoded, tuple) and len(decoded) == len(attributes)
     for name, value, out in zip(names, attributes, decoded, strict=True):
         assert out.dtype == value.dtype
         assert out.shape == value.shape
@@ -94,27 +101,75 @@ def test_attributes_in_the_other_byte_order_encode_the_same():
 def test_decode_refuses_an_attribute_that_names_values_it_does_not_hold():
     # once a segfault: every value read is now checked against what is held
     buffer = np.frombuffer(MALFORMED, dtype=np.uint8)
-    with pytest.raises(ValueError, match="name values it doesn't hold"):
-        trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))
+    with pytest.raises(ValueError, match=r"buffers\[0\] can't be decoded: .*name values it doesn't hold"):
+        trimkit.exchange.draco_decode([buffer])
 
 
-def test_decode_subset_in_any_order_and_views():
+def test_decode_takes_bytes_memoryviews_and_arrays():
     faces, attributes, kinds, _ = primitive(100)
     buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
-    # a subset, in any order, from bytes, a memoryview or a uint8 array
-    wanted = np.array([4, 0, 4], dtype=np.int64)
-    for source in (buffer, memoryview(buffer), np.frombuffer(buffer, dtype=np.uint8)):
-        decoded_faces, decoded = trimkit.exchange.draco_decode(source, wanted)
-        assert np.array_equal(decoded_faces, faces) and len(decoded) == 3
-        assert np.array_equal(decoded[0], attributes[4]) and np.array_equal(decoded[2], attributes[4])
-        assert decoded[1].shape == attributes[0].shape
-    # nothing wanted still decodes the faces
-    decoded_faces, decoded = trimkit.exchange.draco_decode(buffer, np.zeros(0, dtype=np.int64))
-    assert np.array_equal(decoded_faces, faces) and decoded == ()
+    sources = [buffer, memoryview(buffer), np.frombuffer(buffer, dtype=np.uint8)]
+    for decoded_faces, by_id in trimkit.exchange.draco_decode(sources):
+        assert np.array_equal(decoded_faces, faces)
+        # the integers, which draco keeps exactly
+        assert all(np.array_equal(by_id[i], attributes[i]) for i in (3, 4, 5))
+
+
+def test_a_batch_is_its_buffers_one_at_a_time():
+    buffers = []
+    for seed in range(12):
+        faces, attributes, kinds, _ = primitive(50 + 40 * seed, seed)
+        buffers.append(trimkit.exchange.draco_encode(faces, attributes, kinds))
+    batch = trimkit.exchange.draco_decode(buffers)
+    assert len(batch) == len(buffers)
+    for buffer, (faces, by_id) in zip(buffers, batch, strict=True):
+        one_faces, one_by_id = decode_one(buffer)
+        assert np.array_equal(faces, one_faces) and sorted(by_id) == sorted(one_by_id)
+        assert all(
+            np.array_equal(by_id[k], one_by_id[k]) and by_id[k].dtype == one_by_id[k].dtype for k in by_id
+        )
+    assert trimkit.exchange.draco_decode([]) == []
+
+
+def test_the_lowest_failing_buffer_is_raised():
+    faces, attributes, kinds, _ = primitive(100)
+    good = trimkit.exchange.draco_encode(faces, attributes, kinds)
+    for buffers, lowest in (
+        ([good, b"no", good, MALFORMED], 1),
+        ([MALFORMED, good, b"no"], 0),
+        ([good, good, b""], 2),
+    ):
+        with pytest.raises(ValueError, match=rf"^buffers\[{lowest}\] can't be decoded"):
+            trimkit.exchange.draco_decode(buffers)
+
+
+def test_a_large_mesh_round_trips():
+    # a guest's memory grows as it decodes, past the allocator's 16 MiB
+    # between looks at what the system has, many times over
+    points = 1_500_000
+    value = np.random.default_rng(0).random((points, 3)).astype(np.float32)
+    faces = np.arange(3 * (points // 3), dtype=np.int64).reshape((-1, 3))
+    kind = np.array([trimkit.exchange.DracoKind.GENERIC], np.int64)
+    buffer = trimkit.exchange.draco_encode(faces, [value], kind)
+    decoded_faces, by_id = decode_one(buffer)
+    assert np.array_equal(decoded_faces, faces) and np.array_equal(by_id[0], value)
+
+
+def test_only_its_own_bitstream_version_decodes():
+    # glTF's draco extension is bitstream 2.2, the one this decoder reads:
+    # older streams' legacy paths aren't compiled in, so they are refused
+    faces, attributes, kinds, _ = primitive(50)
+    buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
+    assert buffer[:7] == b"DRACO\x02\x02"
+    for major, minor, which in ((2, 1, "minor"), (1, 3, "major"), (3, 0, "major")):
+        relabeled = buffer[:5] + bytes([major, minor]) + buffer[7:]
+        refused = rf"^buffers\[0\] can't be decoded: .*Unsupported {which} version"
+        with pytest.raises(ValueError, match=refused):
+            decode_one(relabeled)
 
 
 def test_rejects():
-    faces, attributes, kinds, _ = primitive(100)
+    faces, attributes, _, _ = primitive(100)
     position = [attributes[0]]
     one = np.array([trimkit.exchange.DracoKind.POSITION], dtype=np.int64)
     with pytest.raises(TypeError):
@@ -131,11 +186,8 @@ def test_rejects():
         trimkit.exchange.draco_encode(faces, position, np.array([5], dtype=np.int64))
     with pytest.raises(ValueError, match="at least one"):
         trimkit.exchange.draco_encode(faces, [], np.zeros(0, dtype=np.int64))
-    buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
-    with pytest.raises(ValueError, match="no draco attribute 99"):
-        trimkit.exchange.draco_decode(buffer, np.array([99], dtype=np.int64))
-    with pytest.raises(ValueError, match="not a draco attribute"):
-        trimkit.exchange.draco_decode(buffer, np.array([-1], dtype=np.int64))
+    with pytest.raises(TypeError, match=r"buffers\[0\]"):
+        trimkit.exchange.draco_decode(["a str is not bytes"])
 
 
 def test_corrupt_buffers_raise_not_crash():
@@ -143,6 +195,7 @@ def test_corrupt_buffers_raise_not_crash():
     buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
     rng = np.random.default_rng(1)
     decoded = refused = 0
+    corrupted, first_refused = [], None
     for i in range(300):
         if i % 2:
             corrupt = buffer[: rng.integers(0, len(buffer))]
@@ -151,16 +204,22 @@ def test_corrupt_buffers_raise_not_crash():
             hit = rng.integers(0, len(raw), 8)
             raw[hit] = rng.integers(0, 256, 8)
             corrupt = raw.tobytes()
+        corrupted.append(corrupt)
         try:
-            decoded_faces, (position,) = trimkit.exchange.draco_decode(corrupt, np.array([0], dtype=np.int64))
+            decoded_faces, by_id = decode_one(corrupt)
         except ValueError:
             refused += 1
+            first_refused = i if first_refused is None else first_refused
             continue
         decoded += 1
         # a buffer that still decodes must still be internally consistent
-        assert decoded_faces.min(initial=0) >= 0 and decoded_faces.max(initial=-1) < len(position)
+        points = len(by_id[0]) if by_id else 0
+        assert decoded_faces.min(initial=0) >= 0 and decoded_faces.max(initial=-1) < points
     # both, or the loop checked only one side of it
     assert decoded > 0 and refused > 0, (decoded, refused)
+    # and all of them at once refuse as the first of them did alone
+    with pytest.raises(ValueError, match=rf"^buffers\[{first_refused}\] can't be decoded"):
+        trimkit.exchange.draco_decode(corrupted)
 
 
 def test_empty_primitive_refused():
@@ -189,7 +248,7 @@ def test_quantization_bits_bound_the_error(name, bits):
     value = np.random.default_rng(bits).random((500, 3)).astype(np.float32) * 10
     faces = np.arange(498, dtype=np.int64).reshape((-1, 3))
     buffer = trimkit.exchange.draco_encode(faces, [value], np.array([kind], np.int64), quantization_bits=bits)
-    _, (out,) = trimkit.exchange.draco_decode(buffer, np.zeros(1, np.int64))
+    out = decode_one(buffer)[1][0]
     if bits == 0:
         assert np.array_equal(out, value)
     else:
@@ -203,7 +262,7 @@ def test_quantization_bits_only_touch_floats():
     faces = np.arange(30, dtype=np.int64).reshape((-1, 3))
     kind = np.array([trimkit.exchange.DracoKind.COLOR], np.int64)
     buffer = trimkit.exchange.draco_encode(faces, [value], kind, quantization_bits=2)
-    assert np.array_equal(trimkit.exchange.draco_decode(buffer, np.zeros(1, np.int64))[1][0], value)
+    assert np.array_equal(decode_one(buffer)[1][0], value)
 
 
 @pytest.mark.parametrize(
@@ -220,7 +279,7 @@ def test_integers_of_the_widest_range_round_trip(value):
     faces = np.arange(len(value), dtype=np.int64).reshape((-1, 3))
     kind = np.array([trimkit.exchange.DracoKind.GENERIC], np.int64)
     buffer = trimkit.exchange.draco_encode(faces, [value], kind)
-    assert np.array_equal(trimkit.exchange.draco_decode(buffer, np.zeros(1, np.int64))[1][0], value)
+    assert np.array_equal(decode_one(buffer)[1][0], value)
 
 
 RANGE_TOO_WIDE = "attributes\\[0\\] has a range of integers over 2\\*\\*31 - 2"

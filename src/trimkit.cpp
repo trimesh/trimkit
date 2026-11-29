@@ -1190,18 +1190,22 @@ Examples
 (1, 8, 12))");
 }
 
-// -- draco ----------------------------------------------------------------------
+// -- glTF compression: draco and meshopt -----------------------------------------
 //
-// glTF `KHR_draco_mesh_compression` (draco.cpp). Attributes arrive as arrays
-// of any glTF component type, each read through the door as it is, and come
-// back as arrays of the type the buffer holds.
+// glTF's `KHR_draco_mesh_compression`, draco run only in its WebAssembly guest
+// (src/sandbox/), each item in a fresh instance, and
+// `EXT_meshopt_compression`, meshoptimizer's codecs run natively
+// (meshoptimizer.cpp). Each call runs all its items at once on the pool,
+// whose answers are their own, and the lowest item that failed is the one
+// raised.
 
 namespace {
 
 // numpy's dtype for each DracoComponent, in its order
 constexpr nb::dlpack::dtype COMPONENT_DTYPES[] = {
-    nb::dtype<std::int8_t>(),  nb::dtype<std::uint8_t>(),  nb::dtype<std::int16_t>(), nb::dtype<std::uint16_t>(),
-    nb::dtype<std::int32_t>(), nb::dtype<std::uint32_t>(), nb::dtype<float>()};
+    nb::dtype<std::int8_t>(),   nb::dtype<std::uint8_t>(),  nb::dtype<std::int16_t>(), nb::dtype<std::uint16_t>(),
+    nb::dtype<std::int32_t>(),  nb::dtype<std::uint32_t>(), nb::dtype<float>(),        nb::dtype<std::int64_t>(),
+    nb::dtype<std::uint64_t>(), nb::dtype<double>(),        nb::dtype<bool>()};
 static_assert(std::size(COMPONENT_DTYPES) == trimkit::DRACO_COMPONENTS);
 // whether each DracoComponent's dtype is as wide as trimkit.hpp says
 constexpr bool component_widths_agree() {
@@ -1215,7 +1219,7 @@ constexpr bool component_widths_agree() {
 static_assert(component_widths_agree());
 
 // The attribute kinds `draco_encode` takes: each one's index here is its
-// `DracoKind` value, in the unit's order (trimkit.hpp)
+// `DracoKind` value, in the unit's order (src/sandbox/draco.hpp)
 enum class DracoKind : std::uint8_t {};
 constexpr EnumMember DRACO_KIND_NAMES[] = {
     {"POSITION", "Vertex positions: float ones quantized to 14 bits by default."},
@@ -1225,37 +1229,84 @@ constexpr EnumMember DRACO_KIND_NAMES[] = {
     {"GENERIC", "Anything else, stored losslessly by default."}};
 static_assert(std::size(DRACO_KIND_NAMES) == trimkit::DRACO_KINDS);
 
-// draco reads and writes its little-endian format by copying raw bytes, with
-// no byte order of its own: on a big-endian machine every value would come
-// out swapped, so it refuses there before reading anything
+constexpr EnumMember MESHOPT_MODE_NAMES[] = {
+    {"ATTRIBUTES", "Vertex attributes: a byteStride that is a multiple of 4, up to 256."},
+    {"TRIANGLES", "Triangle indices: a count that is a multiple of 3, a byteStride of 2 or 4."},
+    {"INDICES", "Any other indices: a byteStride of 2 or 4."}};
+static_assert(std::size(MESHOPT_MODE_NAMES) == trimkit::MESHOPT_MODES);
+constexpr EnumMember MESHOPT_FILTER_NAMES[] = {
+    {"NONE", "The bytes as the codec decodes them."},
+    {"OCTAHEDRAL", "Unit vectors as signed normalized 8 or 16 bit xyzw: a byteStride of 4 or 8."},
+    {"QUATERNION", "Unit quaternions as signed normalized 16 bit xyzw: a byteStride of 8."},
+    {"EXPONENTIAL", "float32 values from a shared exponent and a 24 bit mantissa: any byteStride."},
+    {"COLOR", "RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8."}};
+static_assert(std::size(MESHOPT_FILTER_NAMES) == trimkit::MESHOPT_FILTERS);
+
+// draco and meshopt read and write their formats by copying raw bytes, with
+// no byte order of their own: on a big-endian machine every value would come
+// out swapped, so they refuse there before reading anything
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 constexpr bool BIG_ENDIAN_MACHINE = true;
 #else
 constexpr bool BIG_ENDIAN_MACHINE = false;
 #endif
 
-void refuse_big_endian() {
+void refuse_big_endian(const char* format) {
     if (BIG_ENDIAN_MACHINE) {
-        trimkit::not_implemented_error(
-            "draco reads and writes only little-endian data, and this machine is big-endian");
+        trimkit::not_implemented_error(std::string(format) +
+                                       " reads and writes only little-endian data, and this machine is big-endian");
+    }
+}
+
+// `run(i)` for each of `count` items on the pool, each item's failure its own:
+// afterwards the lowest item that failed is raised, named as `name[i]`, as a
+// call of that item alone would raise it
+template <typename Run>
+void each_item(const char* name, std::size_t count, const Run& run) {
+    std::vector<std::exception_ptr> failed(count);
+    trimkit::with_pool([&](const trimkit::parallel::Stop& stop) {
+        trimkit::in_parallel(
+            count,
+            [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; i++) {
+                    const std::string item = std::string(name) + "[" + std::to_string(i) + "]";
+                    try {
+                        run(i);
+                    } catch (const std::bad_alloc&) {
+                        failed[i] = std::current_exception();
+                    } catch (const std::invalid_argument& error) {
+                        // "buffers[2] can't be decoded: ...", from "can't be decoded: ..."
+                        failed[i] = std::make_exception_ptr(std::invalid_argument(item + " " + error.what()));
+                    } catch (const std::runtime_error& error) {
+                        failed[i] = std::make_exception_ptr(std::runtime_error(item + ": " + error.what()));
+                    }
+                }
+            },
+            stop);
+    });
+    for (const std::exception_ptr& failure : failed) {
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
     }
 }
 
 nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument,
                        const trimkit::AnyArguments& attributes, const trimkit::Array<std::int64_t, -1>& kinds_argument,
                        const std::optional<trimkit::Number<std::int64_t>>& bits_argument) {
-    refuse_big_endian();
+    refuse_big_endian("draco");
     const trimkit::In<std::int64_t, -1> kind_numbers = trimkit::read(kinds_argument, "kinds");
     // every attribute read and checked while we hold the GIL, held so its
     // view stays valid
     std::vector<trimkit::AnyIn> arrays(nb::len(attributes));
     std::vector<trimkit::DracoAttributeInput> inputs(arrays.size());
+    // only the glTF types: an encode refuses what an accessor can't be
+    const nb::dlpack::dtype* gltf_end = std::begin(COMPONENT_DTYPES) + trimkit::DRACO_GLTF_COMPONENTS;
     for (std::size_t i = 0; i < arrays.size(); i++) {
         const std::string name = "attributes[" + std::to_string(i) + "]";
         arrays[i] = trimkit::read_any(attributes[i], name);
-        const nb::dlpack::dtype* type =
-            std::find(std::begin(COMPONENT_DTYPES), std::end(COMPONENT_DTYPES), arrays[i].dtype());
-        if (type == std::end(COMPONENT_DTYPES)) {
+        const nb::dlpack::dtype* type = std::find(std::begin(COMPONENT_DTYPES), gltf_end, arrays[i].dtype());
+        if (type == gltf_end) {
             trimkit::type_error(name + " is not a glTF component type");
         }
         inputs[i].data = arrays[i].data();
@@ -1275,46 +1326,133 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
     }
     const std::vector<std::uint32_t> triangles = trimkit::read_indices<std::uint32_t>(faces_argument, "faces", count);
     const std::vector<std::int64_t> kinds(kind_numbers.data(), kind_numbers.data() + kind_numbers.shape(0));
+    // what the guest refuses too: only here can a negative one mean "none"
+    if (bits_argument && (*bits_argument < 0 || *bits_argument > trimkit::DRACO_MOST_QUANTIZATION_BITS)) {
+        trimkit::refuse("quantization_bits must be from 0, lossless, to " +
+                        std::to_string(trimkit::DRACO_MOST_QUANTIZATION_BITS));
+    }
     std::vector<char> encoded;
+    std::string refusal;
     {
         const trimkit::GilReleased release;
-        encoded =
-            trimkit::draco_encode_mesh(triangles, count, inputs, kinds,
-                                       bits_argument ? std::optional<std::int64_t>(*bits_argument) : std::nullopt);
+        trimkit::sandbox_draco_encode(triangles, count, inputs, kinds,
+                                      bits_argument ? std::int64_t{*bits_argument} : -1, &encoded, &refusal);
+    }
+    if (!refusal.empty()) {
+        trimkit::refuse(refusal);
     }
     return nb::bytes(encoded.data(), encoded.size());
 }
 
-std::tuple<trimkit::Out<std::int64_t>, trimkit::AnyOuts> draco_decode(
-    const trimkit::Array<std::uint8_t, -1>& buffer_argument,
-    const trimkit::Array<std::int64_t, -1>& attributes_argument) {
-    refuse_big_endian();
-    // bytes and memoryviews are uint8 buffers already, viewed without a copy
-    const trimkit::In<std::uint8_t, -1> buffer = trimkit::read(buffer_argument, "buffer");
-    const trimkit::In<std::int64_t, -1> ids_given = trimkit::read(attributes_argument, "draco_attributes");
-    const std::vector<std::int64_t> ids(ids_given.data(), ids_given.data() + ids_given.shape(0));
-    std::vector<std::int64_t> faces;
-    std::vector<trimkit::DracoAttributeOutput> decoded;
-    {
-        const trimkit::GilReleased release;
-        trimkit::draco_decode_mesh(buffer.data(), buffer.size(), ids, &faces, &decoded);
+using DracoMeshOut = nb::typed<nb::tuple, trimkit::Out<std::int64_t>, trimkit::AnyOutsById>;
+
+nb::typed<nb::list, DracoMeshOut> draco_decode(const trimkit::ByteBuffers& buffers_argument) {
+    refuse_big_endian("draco");
+    const std::vector<trimkit::In<std::uint8_t, -1>> held = trimkit::read_byte_items<-1>(buffers_argument, "buffers");
+    std::vector<trimkit::DracoDecoded> decoded(held.size());
+    each_item("buffers", held.size(), [&](std::size_t i) {
+        trimkit::sandbox_draco_decode(held[i].data(), held[i].size(), &decoded[i]);
+        if (!decoded[i].refusal.empty()) {
+            trimkit::refuse("can't be decoded: " + decoded[i].refusal);
+        }
+    });
+    nb::list meshes;
+    for (trimkit::DracoDecoded& mesh : decoded) {
+        nb::dict attributes;
+        for (trimkit::DracoAttributeOutput& a : mesh.attributes) {
+            const nb::dlpack::dtype type = COMPONENT_DTYPES[static_cast<std::size_t>(a.component)];
+            const auto points = static_cast<std::size_t>(mesh.points);
+            attributes[nb::int_(a.unique_id)] =
+                nb::cast(a.components == 1 ? trimkit::to_numpy(std::move(a.values), {points}, type)
+                                           : trimkit::to_numpy(std::move(a.values), {points, a.components}, type));
+        }
+        meshes.append(nb::make_tuple(trimkit::to_numpy_rows(std::move(mesh.faces), {3}), attributes));
     }
-    nb::list arrays;
-    for (trimkit::DracoAttributeOutput& a : decoded) {
-        const nb::dlpack::dtype type = COMPONENT_DTYPES[static_cast<std::size_t>(a.component)];
-        const std::size_t points =
-            a.values.size() / (a.components * trimkit::DRACO_COMPONENT_BYTES[static_cast<std::size_t>(a.component)]);
-        arrays.append(a.components == 1 ? trimkit::to_numpy(std::move(a.values), {points}, type)
-                                        : trimkit::to_numpy(std::move(a.values), {points, a.components}, type));
+    return nb::borrow<nb::typed<nb::list, DracoMeshOut>>(meshes);
+}
+
+nb::typed<nb::list, trimkit::Out<std::uint8_t>> meshopt_decode(
+    const trimkit::ByteBuffers& buffers_argument, const trimkit::Array<std::int64_t, -1, 4>& layouts_argument) {
+    refuse_big_endian("meshopt");
+    const std::vector<trimkit::In<std::uint8_t, -1>> held = trimkit::read_byte_items<-1>(buffers_argument, "buffers");
+    const trimkit::In<std::int64_t, -1, 4> rows = trimkit::read(layouts_argument, "layouts");
+    if (rows.shape(0) != held.size()) {
+        trimkit::refuse("layouts must have one row per buffer: " + std::to_string(rows.shape(0)) + " rows for " +
+                        std::to_string(held.size()) + " buffers");
     }
-    return {trimkit::to_numpy_rows(std::move(faces), {3}), nb::borrow<trimkit::AnyOuts>(nb::tuple(arrays))};
+    // every layout checked before a byte is read, the lowest first
+    std::vector<trimkit::MeshoptLayout> layouts(held.size());
+    for (std::size_t i = 0; i < layouts.size(); i++) {
+        const std::int64_t* row = rows.data() + (4 * i);
+        layouts[i] = {row[0], row[1], row[2], row[3]};
+        if (const char* refusal = trimkit::meshopt_layout_refusal(layouts[i])) {
+            trimkit::refuse("layouts[" + std::to_string(i) + "] can't be decoded: " + refusal);
+        }
+    }
+    // left unset: a decode that succeeds writes every byte of its view
+    std::vector<std::vector<trimkit::Unset<std::uint8_t>>> views(held.size());
+    each_item("buffers", held.size(), [&](std::size_t i) {
+        views[i].resize(static_cast<std::size_t>(layouts[i].count) * static_cast<std::size_t>(layouts[i].stride));
+        if (const char* refusal =
+                trimkit::meshopt_decode_view(held[i].data(), held[i].size(), layouts[i], trimkit::elements(views[i]))) {
+            trimkit::refuse(std::string("can't be decoded: ") + refusal);
+        }
+    });
+    nb::list decoded;
+    for (std::size_t i = 0; i < views.size(); i++) {
+        decoded.append(trimkit::to_numpy<std::uint8_t>(
+            std::move(views[i]),
+            {static_cast<std::size_t>(layouts[i].count), static_cast<std::size_t>(layouts[i].stride)}));
+    }
+    return nb::borrow<nb::typed<nb::list, trimkit::Out<std::uint8_t>>>(decoded);
+}
+
+nb::typed<nb::list, nb::bytes> meshopt_encode(const trimkit::ByteRows& views_argument,
+                                              const trimkit::Array<std::int64_t, -1>& modes_argument) {
+    refuse_big_endian("meshopt");
+    const std::vector<trimkit::In<std::uint8_t, -1, -1>> views =
+        trimkit::read_byte_items<-1, -1>(views_argument, "views");
+    const trimkit::In<std::int64_t, -1> modes = trimkit::read(modes_argument, "modes");
+    if (modes.shape(0) != views.size()) {
+        trimkit::refuse("modes must have one entry per view: " + std::to_string(modes.shape(0)) + " for " +
+                        std::to_string(views.size()) + " views");
+    }
+    // every view checked before any is encoded, the lowest first
+    for (std::size_t i = 0; i < views.size(); i++) {
+        const trimkit::MeshoptLayout layout{static_cast<std::int64_t>(views[i].shape(0)),
+                                            static_cast<std::int64_t>(views[i].shape(1)), modes.data()[i],
+                                            static_cast<std::int64_t>(trimkit::MeshoptFilter::NONE)};
+        if (const char* refusal = trimkit::meshopt_layout_refusal(layout)) {
+            trimkit::refuse("views[" + std::to_string(i) + "] can't be encoded: " + refusal);
+        }
+    }
+    std::vector<std::vector<std::uint8_t>> encoded(views.size());
+    each_item("views", views.size(), [&](std::size_t i) {
+        const std::string refusal =
+            trimkit::meshopt_encode_view(views[i].data(), views[i].shape(0), views[i].shape(1),
+                                         static_cast<trimkit::MeshoptMode>(modes.data()[i]), &encoded[i]);
+        if (!refusal.empty()) {
+            trimkit::refuse("can't be encoded: " + refusal);
+        }
+    });
+    nb::list buffers;
+    for (const std::vector<std::uint8_t>& bytes : encoded) {
+        buffers.append(nb::bytes(bytes.data(), bytes.size()));
+    }
+    return nb::borrow<nb::typed<nb::list, nb::bytes>>(buffers);
 }
 
 }  // namespace
 
-static void bind_draco(nb::module_& m) {
+static void bind_compression(nb::module_& m) {
     trimkit::bind_enum<DracoKind>(m, "DracoKind", "What a draco attribute holds, as `draco_encode` takes it.",
                                   DRACO_KIND_NAMES);
+    trimkit::bind_enum<trimkit::MeshoptMode>(
+        m, "MeshoptMode", "How a meshopt bufferView is encoded: the extension's `mode`.", MESHOPT_MODE_NAMES);
+    trimkit::bind_enum<trimkit::MeshoptFilter>(m, "MeshoptFilter",
+                                               "What a meshopt bufferView's bytes are filtered by: the extension's "
+                                               "`filter`.",
+                                               MESHOPT_FILTER_NAMES);
     m.def("draco_encode", &draco_encode, nb::arg("faces"), nb::arg("attributes"), nb::arg("kinds"), nb::kw_only(),
           nb::arg("quantization_bits").none() = nb::none(),
           R"(Compress a glTF triangle primitive, keeping vertex order.
@@ -1344,6 +1482,11 @@ Returns
 buffer : bytes
   The draco buffer for the extension's `bufferView`.
 
+Notes
+-----
+Encoded by draco in the same sandbox as `draco_decode`'s: a crash there
+raises RuntimeError, and a mesh past its 4 GB MemoryError.
+
 Examples
 --------
 >>> import numpy as np
@@ -1354,30 +1497,34 @@ Examples
 >>> buffer = trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds)
 >>> type(buffer).__name__
 'bytes')");
-    m.def("draco_decode", &draco_decode, nb::arg("buffer"), nb::arg("draco_attributes"),
-          R"(Decompress a glTF draco buffer, decoding it once.
+    m.def("draco_decode", &draco_decode, nb::arg("buffers"),
+          R"(Decompress glTF draco buffers, every one at once.
 
 Parameters
 ----------
-buffer : bytes, memoryview or (n,) uint8
-  The contents of the extension's `bufferView`.
-draco_attributes : (k,) int64
-  The draco attribute numbers to return, from the extension's
-  `attributes` JSON, in the order wanted.
+buffers : sequence of bytes, memoryview or (n,) uint8
+  The contents of each primitive's extension `bufferView`.
 
 Returns
 -------
-faces : (f, 3) int64
-  Triangles indexing the attribute rows.
-attributes : tuple of (n,) or (n, c) arrays
-  One per requested draco attribute, in the requested order
-  and stored component type.
+meshes : list of (faces, attributes)
+  One per buffer, in order. `faces` is (f, 3) int64, triangles indexing
+  the attribute rows. `attributes` is every attribute the buffer holds, by
+  its draco unique id, which the extension's `attributes` JSON maps each
+  glTF name to: an (n,) or (n, c) array of the type draco stored.
 
 Notes
 -----
-It has no size limit: a buffer of a few bytes can really hold
-millions of points. What it declares beyond the memory available
-raises MemoryError.
+Every buffer is decoded by draco compiled to WebAssembly and run inside
+this process (a sandbox, as Firefox runs its riskier libraries), each in
+an instance of its own on every core: whatever a damaged or hostile
+buffer makes draco do, it does in that instance's memory, which holds
+nothing else, and it can't reach a file, the network or anything of
+Python's. The lowest buffer that fails is the one raised: ValueError if
+it isn't a mesh, RuntimeError if draco crashed, and MemoryError for one
+that declares more than the memory available, or than the sandbox's 4
+GB. A buffer of a few bytes can really hold millions of points. Only
+draco bitstream 2.2, glTF's, decodes.
 
 Examples
 --------
@@ -1386,10 +1533,85 @@ Examples
 >>> vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 >>> faces = np.array([[0, 1, 2]], dtype=np.int64)
 >>> kinds = np.array([trimkit.exchange.DracoKind.POSITION], dtype=np.int64)
->>> buffer = np.frombuffer(trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds), np.uint8)
->>> faces, attributes = trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))
+>>> buffer = trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds)
+>>> meshes = trimkit.exchange.draco_decode([buffer])
+>>> faces, attributes = meshes[0]
 >>> faces.tolist(), attributes[0].tolist()
 ([[0, 1, 2]], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))");
+    m.def("meshopt_decode", &meshopt_decode, nb::arg("buffers"), nb::arg("layouts"),
+          R"(Decompress glTF meshopt bufferViews, every one at once.
+
+Parameters
+----------
+buffers : sequence of bytes, memoryview or (n,) uint8
+  Each bufferView's compressed bytes: the extension's `buffer`,
+  `byteOffset` and `byteLength`.
+layouts : (n, 4) int64
+  One row per buffer, the extension's own values: `count`, `byteStride`,
+  `mode` as a `MeshoptMode` and `filter` as a `MeshoptFilter`.
+
+Returns
+-------
+views : list of (count, byteStride) uint8
+  Each bufferView decoded and its filter undone: what its accessors read,
+  as they would an uncompressed bufferView's bytes.
+
+Notes
+-----
+Every layout is checked against the extension's rules before any bytes
+are read, and the lowest that breaks one raises ValueError. Then every
+buffer is decoded on every core by meshoptimizer's own decoders, which
+were written for untrusted files and run as normal code: the lowest
+buffer that isn't its layout's stream raises ValueError, and one that
+needs more memory than there is MemoryError.
+
+Examples
+--------
+>>> import numpy as np
+>>> import trimkit
+>>> rows = np.arange(24, dtype=np.uint8).reshape(2, 12)
+>>> mode = trimkit.exchange.MeshoptMode.ATTRIBUTES
+>>> [buffer] = trimkit.exchange.meshopt_encode([rows], np.array([mode], dtype=np.int64))
+>>> layouts = np.array([[2, 12, mode, trimkit.exchange.MeshoptFilter.NONE]], dtype=np.int64)
+>>> views = trimkit.exchange.meshopt_decode([buffer], layouts)
+>>> bool((views[0] == rows).all())
+True)");
+    m.def("meshopt_encode", &meshopt_encode, nb::arg("views"), nb::arg("modes"),
+          R"(Compress glTF bufferViews with meshopt, every one at once.
+
+Parameters
+----------
+views : sequence of (count, byteStride) uint8
+  Each bufferView's bytes, a row per element.
+modes : (n,) int64
+  Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
+  multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
+  bytes, and TRIANGLES a count that is a multiple of 3.
+
+Returns
+-------
+buffers : list of bytes
+  Each view compressed, unfiltered, for the extension's `buffer`:
+  attributes at vertex codec version 0, as EXT_meshopt_compression
+  requires. Attributes and INDICES decode to exactly the same bytes;
+  TRIANGLES to the same triangles in the same order, each of which may
+  start at a different vertex.
+
+Notes
+-----
+Encoded on every core by meshoptimizer's own encoders.
+
+Examples
+--------
+>>> import numpy as np
+>>> import trimkit
+>>> indices = np.array([0, 1, 2, 2, 1, 3], dtype=np.uint16).view(np.uint8).reshape(6, 2)
+>>> mode = trimkit.exchange.MeshoptMode.TRIANGLES
+>>> buffers = trimkit.exchange.meshopt_encode([indices], np.array([mode], dtype=np.int64))
+>>> layouts = np.array([[6, 2, mode, trimkit.exchange.MeshoptFilter.NONE]], dtype=np.int64)
+>>> views = trimkit.exchange.meshopt_decode(buffers, layouts)
+>>> views[0].view(np.uint16).reshape(-1, 3).shape
+(2, 3))");
 }
 
 // -- collision -------------------------------------------------------------------
@@ -1991,12 +2213,17 @@ Built from: )" TRIMKIT_UPSTREAM ".";
     m.attr("Mesh") = nb::module_::import_("builtins")
                          .attr("tuple")[nb::make_tuple(ndarray[numpy.attr("float64")], ndarray[numpy.attr("int64")])];
     // a module of the extension, importable as `trimkit.exchange` too
-    nb::module_ exchange = m.def_submodule("exchange", R"(Reading and writing data formats: draco and SVG paths.
+    nb::module_ exchange =
+        m.def_submodule("exchange", R"(Reading and writing data formats: glTF's compression and SVG paths.
 
 Attributes
 ----------
 DracoKind : enum.IntEnum
   What a draco attribute holds, as `draco_encode` takes it.
+MeshoptMode : enum.IntEnum
+  How a meshopt bufferView is encoded: the extension's `mode`.
+MeshoptFilter : enum.IntEnum
+  What a meshopt bufferView's bytes are filtered by: the extension's `filter`.
 SvgKind : enum.IntEnum
   What drew an SvgSegment, its `kind` field.
 SvgSegment : numpy.dtype
@@ -2013,7 +2240,7 @@ True)");
     bind_triangulate(m);
     bind_vhacd(m);
     bind_xatlas(m);
-    bind_draco(exchange);
+    bind_compression(exchange);
     bind_svg(exchange);
     bind_meshoptimizer(m);
     bind_collision(m);

@@ -26,6 +26,18 @@
 
 namespace draco {
 
+//// TRIMKIT PATCH: perf.one-probability-sort
+// RAnsSymbolEncoder's functor sorting symbol ids by their probabilities, one
+// type for every bit length
+struct RAnsProbabilityLess {
+  explicit RAnsProbabilityLess(const std::vector<rans_sym>* probs)
+      : probabilities(probs) {}
+  bool operator()(int i, int j) const {
+    return probabilities->at(i).prob < probabilities->at(j).prob;
+  }
+  const std::vector<rans_sym>* probabilities;
+};
+//// TRIMKIT END PATCH
 // A helper class for encoding symbols using the rANS algorithm (see ans.h).
 // The class can be used to initialize and encode probability table needed by
 // rANS, and to perform encoding of symbols into the provided EncoderBuffer.
@@ -55,14 +67,11 @@ class RAnsSymbolEncoder {
   // symbol ids and their probabilities. We don't sort the probability table
   // directly, because that would require an additional indirection during the
   // EncodeSymbol() function.
-  struct ProbabilityLess {
-    explicit ProbabilityLess(const std::vector<rans_sym>* probs)
-        : probabilities(probs) {}
-    bool operator()(int i, int j) const {
-      return probabilities->at(i).prob < probabilities->at(j).prob;
-    }
-    const std::vector<rans_sym>* probabilities;
-  };
+  //// TRIMKIT PATCH: perf.one-probability-sort
+  // the functor outside the template (RAnsProbabilityLess), so its sort is
+  // instantiated once, not once per symbol bit length
+  using ProbabilityLess = RAnsProbabilityLess;
+  //// TRIMKIT END PATCH
 
   // Encodes the probability table into the output buffer.
   bool EncodeTable(EncoderBuffer* buffer);

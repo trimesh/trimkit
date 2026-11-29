@@ -258,11 +258,9 @@ def draco_decode_new(context):
 
     data = context["data"]
     attributes = context["primitive"].get("attributes", {})
-    # the extension's JSON maps glTF names to draco attributes: ask for those
-    names = [name for name in data["attributes"] if name in attributes]
-    wanted = np.array([data["attributes"][name] for name in names], dtype=np.int64)
-    faces, values = trimkit.exchange.draco_decode(context["views"][data["bufferView"]], wanted)
-    out = {attributes[name]: value for name, value in zip(names, values, strict=True)}
+    # the extension's JSON maps glTF names to draco attributes by unique id
+    [(faces, by_id)] = trimkit.exchange.draco_decode([context["views"][data["bufferView"]]])
+    out = {attributes[name]: by_id[ident] for name, ident in data["attributes"].items() if name in attributes}
     if "indices" in context["primitive"]:
         out[context["primitive"]["indices"]] = faces
     return out
@@ -347,7 +345,8 @@ def draco_encode_new(context):
     values = [np.ascontiguousarray(arrays[attributes[n]]) for n in names]
     buffer = trimkit.exchange.draco_encode(indices, values, np.array([draco_kind(n) for n in names]))
     # keep trimesh's guard: a round trip must preserve every count
-    faces, (position,) = trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))
+    [(faces, by_id)] = trimkit.exchange.draco_decode([buffer])
+    position = by_id[0]
     if len(position) != len(values[0]) or len(faces) != len(indices):
         return None
     # draco attribute i is attributes[i], which is the extension's JSON
@@ -360,8 +359,8 @@ def same_encoded(a, b):
     assert (a is None) == (b is None)
     if a is None:
         return None
-    old_faces, (old_position,) = trimkit.exchange.draco_decode(a[0], np.array([a[1]["POSITION"]]))
-    new_faces, (position,) = trimkit.exchange.draco_decode(b[0], np.array([b[1]["POSITION"]]))
+    [(old_faces, old_by_id), (new_faces, new_by_id)] = trimkit.exchange.draco_decode([a[0], b[0]])
+    old_position, position = old_by_id[a[1]["POSITION"]], new_by_id[b[1]["POSITION"]]
     assert np.array_equal(old_faces, new_faces)
     step = np.ptp(position, axis=0).max() / (2**14 - 1)
     assert np.abs(old_position - position).max() <= step

@@ -80,11 +80,21 @@ def tracked_under(directory: Path) -> list[Path]:
     return sorted(p for p in tracked() if p.is_relative_to(directory))
 
 
+# the sandbox's guest as C, which `uv run scripts guest` builds from its
+# sources and git never holds (scripts/__main__.py, `guest`): every export and
+# sdist carries it beside the tracked files
+GENERATED = ROOT / "src" / "sandbox" / "generated"
+
+
+def generated() -> frozenset[Path]:
+    return frozenset(p for p in GENERATED.glob("*") if p.is_file())
+
+
 def export_tracked(destination: Path) -> Path:
-    # every tracked file, modification times kept so ninja rebuilds only what
-    # changed: what every build and sdist starts from
+    # every tracked file and the guest's C, modification times kept so ninja
+    # rebuilds only what changed: what every build and sdist starts from
     shutil.rmtree(destination, ignore_errors=True)
-    for path in tracked():
+    for path in tracked() | generated():
         target = destination / path.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
@@ -135,19 +145,22 @@ class Upstream:
 class Part:
     """
     One `[part.NAME]`: its upstreams, its fuzz harnesses, and its own code,
-    Python-free, in src/NAME.cpp if it has any. src/trimkit.cpp binds every
-    part; one without a unit is a header of ours the module includes.
+    Python-free, in src/NAME.cpp, or src/sandbox/NAME.cpp, if it has any.
+    src/trimkit.cpp binds every part; one without a unit is a header of ours
+    the module includes. A `guest` part's unit is compiled into the sandbox's
+    guest instead (src/sandbox/sandbox.hpp).
     """
 
     name: str
     upstreams: tuple[Upstream, ...]
     fuzz: tuple[str, ...] = ()
     seeds: str = ""
+    guest: bool = False
 
     @property
     def source(self) -> Path | None:
-        unit = ROOT / "src" / f"{self.name}.cpp"
-        return unit if unit.is_file() else None
+        units = [ROOT / "src" / f"{self.name}.cpp", ROOT / "src" / "sandbox" / f"{self.name}.cpp"]
+        return next((unit for unit in units if unit.is_file()), None)
 
 
 @dataclass(frozen=True)
@@ -177,6 +190,15 @@ class Manifest:
         # our C++ that compiles, held to our warnings
         units = [part.source for part in self.parts.values() if part.source is not None]
         return sorted([ROOT / "src" / f"{EXTENSION}.cpp", *units])
+
+    @property
+    def linked_in(self) -> list[Upstream]:
+        # every upstream the module links: what only the sandbox's guest
+        # compiles is in it as the guest's C (src/sandbox/generated/, built by
+        # `uv run scripts guest`), never natively
+        used = {u.name for part in self.parts.values() if not part.guest for u in part.upstreams}
+        used |= {u.name for u in self.extension_upstreams}
+        return [u for u in self.upstreams.values() if u.name in used]
 
     @property
     def compiled_in(self) -> list[Upstream]:
@@ -971,11 +993,21 @@ def plan(manifest: Manifest, target: Target) -> str:
     def object_for(source: Path) -> str:
         return platform.object(f"objects/{source.relative_to(ROOT).as_posix()}")
 
+    def compiled_as(source: Path, values: list[str]) -> list[str]:
+        # a C source (wasm2c's and its runtime's) with the same flags, as GNU C11:
+        # the C++ standard and the flags C has no use for replaced
+        if source.suffix != ".c":
+            return values
+        kept = [v for v in values if not v.startswith("-std=") and v != "-fvisibility-inlines-hidden"]
+        return ["-x", "c", "-std=gnu11", *kept]
+
     # one quiet archive per upstream with sources; its includes and defines
-    # serve whatever links it too
+    # serve whatever links it too. One only the guest compiles is in the
+    # module as the guest's C, so it is built natively only for the fuzzers
+    linked_in = {u.name for u in manifest.linked_in}
     archives = {}
     for upstream in manifest.upstreams.values():
-        if not upstream.sources:
+        if not upstream.sources or (upstream.name not in linked_in and not config.fuzz):
             continue
         unsanitized = [
             f"-fno-sanitize={check}" for check in upstream.no_sanitize if "undefined" in config.sanitizers
@@ -983,7 +1015,9 @@ def plan(manifest: Manifest, target: Target) -> str:
         # with the headers and defines of what it requires, as its users see them
         built_with = [upstream, *(manifest.upstreams[r] for r in upstream.requires)]
         values = [*common.compile, *QUIET.compile, *includes(built_with), *defines(built_with), *unsanitized]
-        objects = [edge("compile", object_for(s), [str(s)], values) for s in upstream.compiled]
+        objects = [
+            edge("compile", object_for(s), [str(s)], compiled_as(s, values)) for s in upstream.compiled
+        ]
         archives[upstream.name] = edge("archive", platform.archive(f"vendored_{upstream.name}"), objects)
 
     # the nanobind runtime, compiled in, quiet like vendored code
@@ -1034,15 +1068,18 @@ def plan(manifest: Manifest, target: Target) -> str:
     ]
     # each part's unit, Python-free: built without Python's headers or the
     # stable ABI, so one that reaches for nanobind fails to compile, and the
-    # fuzz harnesses link the very object the extension does
+    # fuzz harnesses link the very object the extension does. A guest part's
+    # is compiled natively too, so our checks see it, but the module links
+    # only the guest's C of it
     unit_objects = {}
     for part in manifest.parts.values():
         if part.source is None:
             continue
         values = [*common.compile, *ours.compile, *includes(part.upstreams), *defines(part.upstreams)]
         unit_objects[part.name] = edge("compile", object_for(part.source), [str(part.source)], values)
-        objects.append(unit_objects[part.name])
-    linked = [archives[u.name] for u in manifest.compiled_in if u.name in archives]
+        if not part.guest:
+            objects.append(unit_objects[part.name])
+    linked = [archives[u.name] for u in manifest.linked_in if u.name in archives]
     link = [
         "-shared",
         *common.link,
@@ -1121,14 +1158,14 @@ def check() -> None:
         errors.append(
             f"check/fuzz/*.cpp {sorted(present)} don't match trimkit.toml's fuzz and seeds {sorted(named)}"
         )
-    # what a build compiles is exactly what git tracks
+    # what a build compiles is exactly what git tracks, and the guest's C
     for upstream in manifest.upstreams.values():
         if upstream.sources and not upstream.compiled:
             errors.append(f"[upstream.{upstream.name}]: its sources match no files")
         errors += [
             f"{p.relative_to(ROOT)} would be compiled but isn't tracked"
             for p in upstream.compiled
-            if p not in tracked()
+            if p not in tracked() and p not in generated()
         ]
     errors += [
         f"[part.{m.name}]: src/{m.name}.cpp isn't tracked"
