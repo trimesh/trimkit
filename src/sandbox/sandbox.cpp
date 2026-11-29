@@ -1,5 +1,5 @@
 // sandbox.cpp: the host (sandbox.hpp), which runs the guest in this process
-// for each sandboxed library's calls. Python-free (trimkit.hpp).
+// for each sandboxed library's calls.
 //
 // wasm2c translated the guest into C (src/sandbox/generated/guest.c): code
 // that can read and write the guest's own memory, checked on every access,
@@ -19,7 +19,10 @@
 //
 // WebAssembly is little-endian, and the host writes and reads the guest's
 // memory in its own byte order: src/trimkit.cpp refuses big-endian machines.
-#include "../trimkit.hpp"
+//
+// Python-free, and without src/trimkit.hpp: wasm2c's runtime includes
+// <windows.h>, whose declarations src/windows.hpp's would contradict.
+#include "draco.hpp"
 
 #include "guest.h"
 #include "wasm-rt-exceptions.h"
@@ -264,7 +267,7 @@ void trimkit::sandbox_draco_encode(const std::vector<std::uint32_t>& triangles, 
                                    const std::vector<std::int64_t>& kinds, std::int64_t bits,
                                    std::vector<char>* encoded, std::string* refusal) {
     if (kinds.size() != attributes.size()) {
-        refuse("kinds must have one entry per attribute");
+        throw std::invalid_argument("kinds must have one entry per attribute");
     }
     // each array its own block of the guest's, and a table naming them; a
     // kind past DracoKind's, as -1, is the guest's to refuse, as any is
