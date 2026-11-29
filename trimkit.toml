@@ -268,8 +268,8 @@ include = ["vendor/meshoptimizer/src"]
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,
 # traps and the call stack's depth. The guest's C
-# (src/sandbox/generated/guest.c) and our memory unit (src/sandbox/memory.c,
-# its allocations through the door) are compiled with it
+# (src/sandbox/generated/guest.c) and the host's (src/sandbox/runtime.c: the
+# guest's memory through the door, and each call's trap) are compiled with it
 [upstream.wabt]
 repo = "WebAssembly/wabt"
 ref = "1.0.42"
@@ -283,7 +283,7 @@ keep = ["LICENSE", "wasm2c/wasm-rt-exceptions-impl.c"]
 requires = ["simde"]
 sources = [
     "src/sandbox/generated/guest.c",
-    "src/sandbox/memory.c",
+    "src/sandbox/runtime.c",
     "vendor/wabt/wasm2c/wasm-rt-impl.c",
     "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
 ]

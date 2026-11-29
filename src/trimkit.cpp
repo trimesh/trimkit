@@ -1612,6 +1612,15 @@ Examples
 >>> views = trimkit.exchange.meshopt_decode(buffers, layouts)
 >>> views[0].view(np.uint16).reshape(-1, 3).shape
 (2, 3))");
+    // the sandbox failing on purpose (src/sandbox/guest.cpp, SelfTest), so
+    // every wheel's tests show each failure ends as its error, on any thread
+    m.def(
+        "_sandbox_selftest",
+        [](std::uint32_t kind) {
+            const trimkit::GilReleased release;
+            trimkit::sandbox_selftest(kind);
+        },
+        nb::arg("kind"), "Make the sandbox fail on purpose, as `kind` from 1 to 5 says: for the tests alone.");
 }
 
 // -- collision -------------------------------------------------------------------

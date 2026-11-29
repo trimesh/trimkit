@@ -20,13 +20,12 @@
 // WebAssembly is little-endian, and the host writes and reads the guest's
 // memory in its own byte order: src/trimkit.cpp refuses big-endian machines.
 //
-// Python-free, and without src/trimkit.hpp: wasm2c's runtime includes
-// <windows.h>, whose declarations src/windows.hpp's would contradict.
-#include "draco.hpp"
+// Python-free (trimkit.hpp). Of wasm2c's runtime it includes only the guest's
+// own API (guest.h, wasm-rt.h); its internals, and the trap's setjmp, are C's
+// (runtime.c).
+#include "../trimkit.hpp"
 
 #include "guest.h"
-#include "wasm-rt-exceptions.h"
-#include "wasm-rt-impl.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -101,7 +100,7 @@ void w2c_trimkit_out_of_memory(w2c_trimkit* /*unused*/) {
     wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
 }
 
-// -- The guest's memory (memory.c) ----------------------------------------------
+// -- The guest's memory (runtime.c) ---------------------------------------------
 //
 // Grown and freed through the allocation door (allocator.cpp,
 // trimkit_guest_resize), and made here: an instance's first memory is made
@@ -118,6 +117,9 @@ void* trimkit_guest_calloc(std::size_t count, std::size_t size) {
     std::memset(data, 0, count * size);
     return data;
 }
+
+// runtime.c: `run(context)`, the trap that ended it, or 0
+int trimkit_guest_try(void (*run)(void* context), void* context);
 
 }  // extern "C"
 
@@ -163,14 +165,26 @@ std::string trapped(const char* library, wasm_rt_trap_t trap) {
 // `call(instance)` in a fresh instance on this thread, which it leaves
 // instantiated for its reply, of the size `call` returns, to be read. `call`
 // copies in and calls, and holds nothing that needs a destructor: a trap
-// returns here by longjmp
+// returns by longjmp, to runtime.c
 template <typename Call>
 GuestCall run_fresh(const char* library, const Call& call) {
     // once, whichever thread is first: what wasm2c's runtime sets up
     static const bool INITIALIZED = (wasm_rt_init(), true);
     (void)INITIALIZED;
     ran_out_of_memory = false;
-    const auto trap = static_cast<wasm_rt_trap_t>(wasm_rt_impl_try());
+    struct Running {
+        const Call* call;
+        u32 size;
+    } running_call{&call, 0};
+    const auto trap = static_cast<wasm_rt_trap_t>(trimkit_guest_try(
+        [](void* context) noexcept {
+            auto* run = static_cast<Running*>(context);
+            wasm2c_guest_instantiate(&running, &trimkit_imports, &wasi_imports);
+            instantiated = true;
+            w2c_guest_0x5Finitialize(&running);
+            run->size = (*run->call)(&running);
+        },
+        &running_call));
     if (trap != WASM_RT_TRAP_NONE) {
         if (instantiated) {
             instantiated = false;
@@ -181,11 +195,7 @@ GuestCall run_fresh(const char* library, const Call& call) {
         }
         throw std::runtime_error(trapped(library, trap));
     }
-    wasm2c_guest_instantiate(&running, &trimkit_imports, &wasi_imports);
-    instantiated = true;
-    w2c_guest_0x5Finitialize(&running);
-    const u32 size = call(&running);
-    return GuestCall{library, w2c_guest_reply(&running), size};
+    return GuestCall{library, w2c_guest_reply(&running), running_call.size};
 }
 
 // a buffer for the guest: std::bad_alloc past what 32 bits address
@@ -267,7 +277,7 @@ void trimkit::sandbox_draco_encode(const std::vector<std::uint32_t>& triangles, 
                                    const std::vector<std::int64_t>& kinds, std::int64_t bits,
                                    std::vector<char>* encoded, std::string* refusal) {
     if (kinds.size() != attributes.size()) {
-        throw std::invalid_argument("kinds must have one entry per attribute");
+        refuse("kinds must have one entry per attribute");
     }
     // each array its own block of the guest's, and a table naming them; a
     // kind past DracoKind's, as -1, is the guest's to refuse, as any is

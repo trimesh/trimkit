@@ -275,7 +275,7 @@ VERIFIED = "src/sandbox/sandbox.cpp"
 VERIFY_LINKED = ("src/sandbox/sandbox.cpp", "src/allocator.cpp")
 VERIFY_UNCHANGED = (
     "src/sandbox/generated/guest.c",
-    "src/sandbox/memory.c",
+    "src/sandbox/runtime.c",
     "vendor/wabt/wasm2c/wasm-rt-impl.c",
     "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
 )
@@ -782,6 +782,64 @@ def cmd_syntax32(args) -> None:
                 command.append(word)
         run(*command, cwd=entry["directory"])
     print(f"ok: {len(ours)} sources compile as a 32-bit program with the release warnings")
+
+
+# Every Win32 call of ours is declared in src/windows.hpp, and windows.h
+# declares the same calls differently: no unit may reach both, whatever
+# vendored header brings windows.h. Nor may any reach MSVC's own NEON header,
+# arm64_neon.h, whose builtins only cl.exe has, as clang targeting MSVC
+# defines _MSC_VER too. What `lint`'s grep of #includes can't see
+WINDOWS_TARGETS = ("x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows-msvc")
+
+
+def cmd_windows_headers(args) -> None:
+    """
+    Every unit the dev build compiles, preprocessed again for each Windows
+    target with -MG: a header this machine doesn't have, Windows' own
+    included, is named and not followed, so no Windows SDK is needed, and
+    what each unit reaches is read from the list.
+    """
+    build = dev(args.root)
+    compile_commands(args.root)
+    entries = json.loads((build.build_dir / "compile_commands.json").read_text())
+
+    def reached(job: tuple[dict, str]) -> tuple[str, str, set[str], str]:
+        # (the unit, the target, the names of every header it reaches, why it couldn't be read)
+        entry, target = job
+        # of the dev build's flags only what picks headers and macros, as the
+        # rest may be this machine's alone (-fPIC, -march)
+        # (and FLT_EVAL_METHOD, which fast_float #errors without and <cfloat>,
+        # a header this machine doesn't have for Windows, would define)
+        given = shlex.split(entry["command"])
+        command, take = [given[0], f"--target={target}", "-M", "-MG", "-DFLT_EVAL_METHOD=0"], False
+        for word in given[1:]:
+            if take or word.startswith(("-I", "-D", "-U", "-std=")):
+                command.append(word)
+                take = False
+            elif word in ("-isystem", "-iquote", "-x"):
+                command.append(word)
+                take = True  # and the argument after it
+        command.append(entry["file"])
+        made = subprocess.run(command, cwd=entry["directory"], capture_output=True, text=True, check=False)
+        names = {Path(word).name.lower() for word in made.stdout.replace("\\\n", " ").split()[1:]}
+        return entry["file"], target, names, made.stderr.strip() if made.returncode else ""
+
+    jobs = [(entry, target) for entry in entries for target in WINDOWS_TARGETS]
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        results = list(pool.map(reached, jobs))
+    found = []
+    for unit, target, names, failed in results:
+        path = Path(unit)
+        where = f"{path.relative_to(build.source) if path.is_relative_to(build.source) else path} ({target})"
+        if failed:
+            found.append(f"{where}: couldn't be preprocessed: {failed.splitlines()[0]}")
+        if "windows.h" in names and "windows.hpp" in names:
+            found.append(f"{where}: reaches both windows.h and src/windows.hpp")
+        if "arm64_neon.h" in names:
+            found.append(f"{where}: reaches MSVC's arm64_neon.h, which clang can't compile")
+    if found:
+        sys.exit("Windows headers:\n  " + "\n  ".join(sorted(found)))
+    print(f"ok: {len(entries)} units, each on {len(WINDOWS_TARGETS)} Windows targets, reach neither")
 
 
 def cmd_cppcheck(args) -> None:
@@ -2569,6 +2627,7 @@ def cmd_static(args) -> None:
         cmd_audit,
         cmd_tidy,
         cmd_syntax32,
+        cmd_windows_headers,
         cmd_threads,
     ):
         command(args)

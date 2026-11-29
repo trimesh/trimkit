@@ -1,3 +1,4 @@
+import concurrent.futures
 import time
 
 import numpy as np
@@ -220,6 +221,32 @@ def test_corrupt_buffers_raise_not_crash():
     # and all of them at once refuse as the first of them did alone
     with pytest.raises(ValueError, match=rf"^buffers\[{first_refused}\] can't be decoded"):
         trimkit.exchange.draco_decode(corrupted)
+
+
+# The sandbox failing on purpose (src/sandbox/guest.cpp, SelfTest): each
+# failure ends as its error in this process, on this thread and on another
+# (where a trap returns to is per thread), and the next call works as ever.
+# The only test that makes the guest trap on every platform's wheel:
+# check/verify/sandbox.cpp runs these and more, in Linux's image alone
+@pytest.mark.parametrize(
+    ("kind", "error", "message"),
+    [
+        (1, RuntimeError, "^the selftest crashed: it read or wrote outside its memory$"),
+        (2, RuntimeError, "^the selftest crashed: it aborted$"),
+        (3, RuntimeError, "^the selftest crashed: it nested too deeply and ran out of call stack$"),
+        (4, MemoryError, None),
+        (5, RuntimeError, "^the selftest's reply lies outside its memory$"),
+    ],
+)
+def test_a_sandbox_failure_is_its_error(kind, error, message):
+    faces, attributes, kinds, _ = primitive(50)
+    buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
+    with pytest.raises(error, match=message):
+        trimkit.exchange._sandbox_selftest(kind)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool, pytest.raises(error, match=message):
+        pool.submit(trimkit.exchange._sandbox_selftest, kind).result()
+    decoded_faces, _ = decode_one(buffer)
+    assert len(decoded_faces) == len(faces)
 
 
 def test_empty_primitive_refused():

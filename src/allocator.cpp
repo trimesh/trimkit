@@ -266,7 +266,7 @@ static void release_aligned(void* block, std::align_val_t alignment) {
     }
 }
 
-// the sandbox's guest's memory (src/sandbox/memory.c): grown by realloc, which
+// the sandbox's guest's memory (src/sandbox/runtime.c): grown by realloc, which
 // moves a large block without copying it where it can, through the door for
 // what it adds; nullptr when that doesn't fit, which the guest sees as a
 // memory.grow that failed
