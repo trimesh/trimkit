@@ -586,7 +586,10 @@ def _write_patches_table(name: str, digests: dict[str, str]) -> None:
         text = table.sub(lambda _: body, text, count=1)
     elif digests:
         # after the upstream's own table, before whatever table comes next
-        own = re.compile(rf"(\[upstream\.{re.escape(name)}\]\n(?:[^\[\n][^\n]*\n|\n)*?)(?=\n\[|\Z)", re.S)
+        # and the comment above it
+        own = re.compile(
+            rf"(\[upstream\.{re.escape(name)}\]\n(?:[^\[\n][^\n]*\n|\n)*?)(?=\n(?:#[^\n]*\n)*\[|\Z)", re.S
+        )
         text = own.sub(lambda m: m[1] + body.rstrip("\n") + "\n", text, count=1)
     TOML.write_text(text)
 
