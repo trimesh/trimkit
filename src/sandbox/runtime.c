@@ -32,8 +32,9 @@ void trimkit_guest_release(void* block);
 int trimkit_guest_try(void (*run)(void* context), void* context);
 
 /* `run(context)`, which a trap in the guest ends by returning here: the
- * trap's wasm_rt_trap_t, or 0 once `run` returned. `run` must hold nothing
- * that needs a destructor, as longjmp runs none */
+ * trap's wasm_rt_trap_t, or 0 once `run` returned. Nothing `run` calls on the
+ * way to the trap may need a destructor (POSIX's longjmp runs none) or be
+ * noexcept (Windows' unwinds each frame, and a noexcept one terminates) */
 int trimkit_guest_try(void (*run)(void* context), void* context) {
     const int trap = wasm_rt_impl_try();
     if (trap == 0) {

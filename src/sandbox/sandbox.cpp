@@ -165,7 +165,9 @@ std::string trapped(const char* library, wasm_rt_trap_t trap) {
 // `call(instance)` in a fresh instance on this thread, which it leaves
 // instantiated for its reply, of the size `call` returns, to be read. `call`
 // copies in and calls, and holds nothing that needs a destructor: a trap
-// returns by longjmp, to runtime.c
+// returns by longjmp, to runtime.c. Nothing of C++ between there and the trap
+// is noexcept either: Windows' longjmp unwinds each frame it passes, and
+// clang makes noexcept there a cleanup that calls std::terminate
 template <typename Call>
 GuestCall run_fresh(const char* library, const Call& call) {
     // once, whichever thread is first: what wasm2c's runtime sets up
@@ -177,7 +179,7 @@ GuestCall run_fresh(const char* library, const Call& call) {
         u32 size;
     } running_call{&call, 0};
     const auto trap = static_cast<wasm_rt_trap_t>(trimkit_guest_try(
-        [](void* context) noexcept {
+        [](void* context) {
             auto* run = static_cast<Running*>(context);
             wasm2c_guest_instantiate(&running, &trimkit_imports, &wasi_imports);
             instantiated = true;
