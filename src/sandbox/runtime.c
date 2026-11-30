@@ -31,12 +31,12 @@
 #endif
 
 void* trimkit_guest_calloc(size_t count, size_t size);
-void* trimkit_guest_resize(void* block, size_t bytes);
-void trimkit_guest_release(void* block);
+void* trimkit_door_resize(void* block, size_t bytes);
+void trimkit_door_release(void* block);
 
 #define calloc trimkit_guest_calloc
-#define realloc trimkit_guest_resize
-#define free trimkit_guest_release
+#define realloc trimkit_door_resize
+#define free trimkit_door_release
 
 #include "wasm-rt-impl.c"
 #include "wasm-rt-mem-impl.c"

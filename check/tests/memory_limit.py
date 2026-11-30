@@ -75,6 +75,25 @@ def main() -> None:
     with contextlib.suppress(MemoryError):
         trimkit.decompose(vertices, faces, resolution=64_000_000)
 
+    # a mesh past what xatlas can hold: its memory comes through the door too
+    # (left asking libc, which it never checks, it was killed here). A face
+    # of this grid is 54 bytes of the caller's arrays and the float32 and
+    # uint32 copies xatlas reads, which fit, and 76 more for the copies xatlas
+    # makes first (measured 2026-11-30), which don't
+    side = int((limit / 100 / 2) ** 0.5)
+    index = np.arange(side * side, dtype=np.int64)
+    corner = index.reshape((side, side))[:-1, :-1].ravel()
+    vertices = np.zeros((side * side, 3))
+    vertices[:, 0], vertices[:, 1] = np.divmod(index, side)
+    faces = np.concatenate(
+        [
+            np.column_stack([corner, corner + side, corner + 1]),
+            np.column_stack([corner + 1, corner + side, corner + side + 1]),
+        ]
+    )
+    assert refused(trimkit.parametrize, vertices, faces), f"{len(faces)} faces parametrized within the limit"
+    del index, corner, vertices, faces
+
     # outputs handed out first and written by later passes: contour's vertices,
     # sources, faces and keys each fit, together they don't. The door counts
     # what it has handed out but the system hasn't seen written, so the one

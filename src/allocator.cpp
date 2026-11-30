@@ -266,13 +266,15 @@ static void release_aligned(void* block, std::align_val_t alignment) {
     }
 }
 
-// the sandbox's guest's memory (src/sandbox/runtime.c): grown by realloc, which
-// moves a large block without copying it where it can, through the door for
-// what it adds; nullptr when that doesn't fit, which the guest sees as a
-// memory.grow that failed
-extern "C" void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept;
-extern "C" void trimkit_guest_release(void* block) noexcept;
-void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept {
+// The door as a C realloc and free, for what asks for those: the sandbox's
+// guest's memory (src/sandbox/runtime.c), grown by realloc, which moves a
+// large block without copying it where it can, through the door for what it
+// adds, and nullptr when that doesn't fit, which the guest sees as a
+// memory.grow that failed; and xatlas's blocks (src/xatlas.cpp), where
+// nullptr is thrown as std::bad_alloc
+extern "C" void* trimkit_door_resize(void* block, std::size_t bytes) noexcept;
+extern "C" void trimkit_door_release(void* block) noexcept;
+void* trimkit_door_resize(void* block, std::size_t bytes) noexcept {
     const std::int64_t before = block == nullptr ? 0 : held(block, 0);
     std::int64_t entered = 0;
     try {
@@ -289,7 +291,7 @@ void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept {
     return grown;
 }
 
-void trimkit_guest_release(void* block) noexcept { release(block); }
+void trimkit_door_release(void* block) noexcept { release(block); }
 
 // NOLINTEND(cppcoreguidelines-no-malloc, cppcoreguidelines-owning-memory)
 
