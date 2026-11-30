@@ -18,7 +18,8 @@
 #include "draco.hpp"
 
 #include <draco/compression/decode.h>
-#include <draco/compression/expert_encode.h>
+#include <draco/compression/config/encoder_options.h>
+#include <draco/compression/mesh/mesh_sequential_encoder.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -94,7 +95,7 @@ std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size
         mesh.SetFace(draco::FaceIndex(static_cast<std::uint32_t>(i)), face);
     }
     // one value per point in point order, so draco keeps our vertex order
-    draco::ExpertEncoder encoder(mesh);
+    draco::EncoderOptions options = draco::EncoderOptions::CreateDefaultOptions();
     for (std::size_t i = 0; i < attributes.size(); i++) {
         const DracoAttributeInput& a = attributes[i];
         const draco::DataType type = DATA_TYPES[static_cast<std::size_t>(a.component)];
@@ -118,13 +119,16 @@ std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size
         mesh.attribute(id)->buffer()->Update(a.data, stride * static_cast<std::int64_t>(count));
         const int quantized = bits >= 0 ? static_cast<int>(bits) : quantization_bits(kind);
         if (type == draco::DT_FLOAT32 && quantized > 0) {
-            encoder.SetAttributeQuantization(id, quantized);
+            options.SetAttributeInt(id, "quantization_bits", quantized);
         }
     }
-    encoder.SetSpeedOptions(10 - COMPRESSION_LEVEL, 10 - COMPRESSION_LEVEL);
-    encoder.SetEncodingMethod(draco::MESH_SEQUENTIAL_ENCODING);
+    options.SetSpeed(10 - COMPRESSION_LEVEL, 10 - COMPRESSION_LEVEL);
+    // sequential, which keeps vertex order (edgebreaker reorders them), and
+    // the one mesh encoder linked: its edgebreaker decoder stays
+    draco::MeshSequentialEncoder encoder;
+    encoder.SetMesh(mesh);
     draco::EncoderBuffer buffer;
-    const draco::Status status = encoder.EncodeToBuffer(&buffer);
+    const draco::Status status = encoder.Encode(options, &buffer);
     if (!status.ok()) {
         return "draco failed to encode: " + status.error_msg_string();
     }
