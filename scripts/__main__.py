@@ -2308,6 +2308,17 @@ CODE_MUTANTS = {
         ),
         "src/vhacd.cpp",
     ),
+    # xatlas's progress reports never look at the Stop: Ctrl-C waits for the whole parameterization
+    "parametrize_never_polls": PlantedBug(
+        ("test",),
+        (
+            (
+                "    if (trimkit::stopped(polled.stop)) {",
+                "    if (polled.stop.poll == nullptr && trimkit::stopped(polled.stop)) {",
+            ),
+        ),
+        "src/xatlas.cpp",
+    ),
     # a device's log, grown for a query with many crossings, kept after it
     "device_log_kept": PlantedBug(
         ("test",),

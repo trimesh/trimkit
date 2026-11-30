@@ -93,9 +93,10 @@ std::vector<trimkit::ConvexHullMesh> trimkit::decompose_mesh(const double* verti
     const std::unique_ptr<VHACD::IVHACD, Release> vhacd(VHACD::CreateVHACD());
     Progress progress(vhacd.get(), stop);
     parameters.m_callback = &progress;
-    vhacd->Compute(vertices, static_cast<std::uint32_t>(vertex_count), triangles.data(),
-                   static_cast<std::uint32_t>(triangles.size() / 3), parameters);
-    if (stopped(stop)) {
+    // false only once Progress cancelled it, with no hulls: a Ctrl-C after its
+    // last progress report leaves it whole, and Python raises it on return
+    if (!vhacd->Compute(vertices, static_cast<std::uint32_t>(vertex_count), triangles.data(),
+                        static_cast<std::uint32_t>(triangles.size() / 3), parameters)) {
         throw Stopped{};
     }
     hulls.resize(vhacd->GetNConvexHulls());
