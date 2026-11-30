@@ -2849,6 +2849,11 @@ def shader(write: bool) -> None:
 # job, and every sdist carries it
 WASI_SDK = Path("/opt/wasi-sdk")
 WABT = Path("/opt/wabt")
+# the most the guest's C may be: 6,997,961 bytes on 2026-11-30, kept small by
+# draco-one-probability-sort.patch (one stable_sort, not 18 rANS copies) and by
+# linking only the sequential mesh encoder (src/sandbox/draco.cpp), so a change
+# that undoes either fails here instead of shipping 2 MB more C in every sdist
+GUEST_C_BYTES = 7_200_000
 
 
 def guest(root: Path = ROOT) -> None:
@@ -2883,6 +2888,9 @@ def guest(root: Path = ROOT) -> None:
         module = built / "guest.wasm"
         run(clang, *builder.GUEST_COMPILE, *builder.GUEST_LINK, *objects, "-o", module, capture=True)
         run(WABT / "bin" / "wasm2c", module, *builder.GUEST_WASM2C, "-o", built / "guest.c", capture=True)
+        size = (built / "guest.c").stat().st_size
+        if size > GUEST_C_BYTES:
+            sys.exit(f"the guest's C is {size:,} bytes, past GUEST_C_BYTES ({GUEST_C_BYTES:,})")
         generated = root / builder.GENERATED.relative_to(ROOT)
         generated.mkdir(exist_ok=True)
         for name in builder.GUEST_FILES:

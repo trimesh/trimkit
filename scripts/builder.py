@@ -889,10 +889,15 @@ def ignorelist(manifest: Manifest) -> str:
     for upstream in manifest.upstreams.values():
         directories += upstream.include
     # a section per check (its name is a pattern, so one can't name several),
-    # each over every vendored directory, however the build names the tree
+    # each over every vendored directory, however the build names the tree.
+    # Of `integer`, only the wraps C++ defines: its signed overflow, shifts and
+    # division by zero are undefined, and `undefined` checks them everywhere
+    # (an upstream's own exception is trimkit.toml's `no_sanitize`)
+    defined_wraps = ("unsigned-integer-overflow", "unsigned-shift-base")
     lines = []
     for check in OURS_CHECKS:
-        lines += [f"[{check}]", *(f"src:*/{d}/*" for d in directories)]
+        for section in defined_wraps if check == "integer" else (check,):
+            lines += [f"[{section}]", *(f"src:*/{d}/*" for d in directories)]
     # std::make_shared's cast to its not yet constructed storage: libstdc++ 14
     # moved it from _Sp_counted_ptr_inplace, which clang's own cfi_ignorelist
     # names, into __aligned_buffer::_M_ptr
