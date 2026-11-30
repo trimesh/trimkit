@@ -967,6 +967,15 @@ def instrumentation(config: Config) -> Flags:
         # and past a vector's size inside its capacity, which ASan alone can't
         # see: libstdc++ marks the slack poisoned (every object is built with it)
         flags += Flags(("-D_GLIBCXX_SANITIZE_VECTOR",))
+    if "fuzzer" in config.sanitizers:
+        # not libFuzzer's compare tracing: every traced compare writes the
+        # fuzzer's one table of recent compares, unlocked, so the threads of a
+        # fan-out fight over its cache lines and a call takes longer the more
+        # cores run it (one V-HACD input: 2.6 s on one core, 15 s on four, past
+        # the fuzzer's timeout; without it 0.8 s and 1.7 s). Edge counters
+        # still steer the fuzzer, which covered as much in 30 s at 1.6 times
+        # the inputs a second (svgpath) to 4 times (meshoptimizer_codec)
+        flags += Flags(("-fno-sanitize-coverage=trace-cmp",))
     if "undefined" in config.sanitizers:
         flags += Flags((f"-fsanitize-ignorelist={config.build_dir / IGNORELIST}",))
     if "cfi" in config.sanitizers:

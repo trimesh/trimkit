@@ -607,7 +607,10 @@ size_t meshopt_encodeIndexSequence(unsigned char* buffer, size_t buffer_size, co
 		// we want the encoded delta to fit into one byte (7 bits), but 2 bits are used for sign and baseline index
 		// for now we immediately switch the baseline when delta grows too large - this can be adjusted arbitrarily
 		int cd = int(index - last[current]);
-		current ^= ((cd < 0 ? -cd : cd) >= 30);
+		//// TRIMKIT PATCH: fix.index-delta-magnitude
+		// the delta's magnitude unsigned: -cd overflows when cd is INT_MIN
+		current ^= ((cd < 0 ? 0u - unsigned(cd) : unsigned(cd)) >= 30);
+		//// TRIMKIT END PATCH
 
 		// encode delta from the last index
 		unsigned int d = index - last[current];

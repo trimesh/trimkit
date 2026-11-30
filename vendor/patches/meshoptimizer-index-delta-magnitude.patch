@@ -1,0 +1,32 @@
+kind: fix
+
+upstream: not yet reported to meshoptimizer.
+
+meshopt_encodeIndexSequence picks its baseline from the magnitude of the
+index's delta, taken as `cd < 0 ? -cd : cd` on an int: when two indices are
+2**31 apart cd is INT_MIN and -cd overflows, which is undefined. The
+magnitude is taken unsigned instead, the same value everywhere else. What it
+encodes is read back and refused by trimkit either way (a jump of 2**30 or
+more loses its top bit), so only the undefined negation changes.
+
+Found 2026-11-30 by fuzz/meshoptimizer_codec.cpp built without the vendored
+directories' integer-check ignorelist (UBSan: negation of -2147483648 at
+indexcodec.cpp:610). Run by
+tests/test_meshoptimizer.py::test_indices_the_codec_would_lose_are_refused
+([0, 2**31]); the sanitized builds leave vendored code out of the integer
+checks (builder.ignorelist), so only a build without that list reports it.
+
+--- a/src/indexcodec.cpp
++++ b/src/indexcodec.cpp
+@@ -607,7 +607,10 @@
+ 		// we want the encoded delta to fit into one byte (7 bits), but 2 bits are used for sign and baseline index
+ 		// for now we immediately switch the baseline when delta grows too large - this can be adjusted arbitrarily
+ 		int cd = int(index - last[current]);
+-		current ^= ((cd < 0 ? -cd : cd) >= 30);
++		//// TRIMKIT PATCH: fix.index-delta-magnitude
++		// the delta's magnitude unsigned: -cd overflows when cd is INT_MIN
++		current ^= ((cd < 0 ? 0u - unsigned(cd) : unsigned(cd)) >= 30);
++		//// TRIMKIT END PATCH
+ 
+ 		// encode delta from the last index
+ 		unsigned int d = index - last[current];

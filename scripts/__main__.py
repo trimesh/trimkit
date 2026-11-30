@@ -710,9 +710,11 @@ def replay_32bit(root: Path, corpus: Path, findings: Path) -> bool:
         for name in part.fuzz:
             run(
                 # SSE2 floating point, as the x86 Windows wheel has: x87's
-                # 80-bit registers round twice, which no shipped build does
+                # 80-bit registers round twice, which no shipped build does.
+                # NDEBUG as every build has (OPTIMIZE): an upstream's assert
+                # marks a case it handles, like V-HACD's flat point sets
                 tool("clang++"), "-m32", "-msse2", "-mfpmath=sse",
-                "-std=c++17", "-O1", "-g", "-D_GLIBCXX_ASSERTIONS",
+                "-std=c++17", "-O1", "-g", "-DNDEBUG", "-D_GLIBCXX_ASSERTIONS",
                 "-fsanitize=fuzzer,address,undefined", "-fno-sanitize-recover=all",
                 *includes, *defines, CHECK / "fuzz" / f"{name}.cpp", *([part.source] if part.source else []),
                 "-o", directory / f"fuzz_{name}",
