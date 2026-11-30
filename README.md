@@ -210,11 +210,11 @@ How it does, on 8 cores, against a plain loop and the best of three pools writte
 | uneven: 10,000 items of 1 µs, the first eighth 20 times slower | 33,484 | 4,287 | 4,272 |
 | random: 10,000 items of 1 µs, each 2 to 128 times that at random | 17,829 | 2,315 | 2,537 |
 
-A tiny call wakes no helper thread, which is why it costs about what the plain loop costs. The bench runs 144 cells like these, with one caller and with four, alone and beside a busy neighbour. It fails a cell where the pool takes 10% longer than the best hand-written pool (plus 20 µs and one costliest item), or 25% more CPU (plus 50 µs), in each of three tries.
+A tiny call wakes no helper thread, which is why it costs about what the plain loop costs. The bench runs 144 cells like these, with one caller and with one caller per core, alone and beside a busy neighbour. Each cell is measured once, over seven rounds. A cell fails if the pool takes 10% longer than the best hand-written pool (plus 24 µs and one costliest item), or uses 25% more CPU (plus 50 µs). It also fails if the pool loses to the plain loop. Each round runs the plain loop just before and just after the pool. The pool may trail the slower of the two by that same small allowance, plus the gap between the two plain loops and 0.35 µs for each slice of work it handed out.
 
 The pool is used by big batches in `RayScene`, `Boxes` and `CollisionScene` queries, by the heavy inner steps of `decompose` and `parametrize`, and by the lists of buffers the glTF compression calls take. Everything else runs on the calling thread, and no vendored library starts threads of its own.
 
-The pool only uses cores the process is allowed to use, and it respects a Linux container's CPU limit. Helper threads exit after 10 seconds with no work. If you fork within those 10 seconds, CPython prints its warning about forking a process that has threads.
+The pool only uses cores the process is allowed to use, and it respects a Linux container's CPU limit. It also counts the threads that are inside its calls, and wakes a helper only when a core is free. So when eight threads call at once on eight cores, each runs its own loop and no helpers get in the way. Helper threads exit after 10 seconds with no work. If you fork within those 10 seconds, CPython prints its warning about forking a process that has threads.
 
 ### Compressed glTF
 

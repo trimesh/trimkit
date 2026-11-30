@@ -3,9 +3,9 @@
 (* Does src/parallel.hpp do what Scheduler.tla says? A traced build of the *)
 (* header (TRIMKIT_TRACE, run by check/verify/tla/trace.cpp on the real pool)    *)
 (* logs every step of the protocol: its thread, the model action it is,    *)
-(* what it took, and every slot word, `left`, and the wake, spinning and   *)
-(* live counts just after it, all under one lock, so the log is one order  *)
-(* the steps really took. TraceLog.tla is that log.                        *)
+(* what it took, and every slot word, `left`, and the wake, spinning, live *)
+(* and busy counts just after it, all under one lock, so the log is one    *)
+(* order the steps really took. TraceLog.tla is that log.                  *)
 (*                                                                         *)
 (* This spec walks the model along the log: each record must be the next  *)
 (* step the model allows its thread (the action for that thread's step),   *)
@@ -34,16 +34,21 @@ SameState(r) ==
     /\ wake' = r.wake
     /\ spinning' = r.spinning
     /\ live' = r.live
+    /\ busy' = r.busy
 
-\* what the step took, where the C++ logged it: the range a claim took, the
-\* helpers a decision wants, the slot a publish reserved
+\* what the step took, where the C++ logged it: whether a call shares at
+\* once and the helpers it then wants, the range a claim took, the helpers a
+\* decision wants, the slot a publish reserved
 After(t) == stack'[t][Len(stack'[t])]
 SameChoice(t, r) ==
+    /\ r.action = "CallerEnter" =>
+           IF r.arg[1] = 0 THEN After(t).pc = "Claim" ELSE After(t).pc = "Publish" /\ After(t).want = r.arg[1] - 1
     /\ r.action \in {"CallerClaim", "WorkerClaim"} /\ r.arg[1] # 0 =>
            After(t).pc = "Run" /\ After(t).b = r.arg[1] /\ After(t).e = r.arg[2]
     /\ r.action \in {"CallerClaim", "WorkerClaim"} /\ r.arg[1] = 0 => After(t).pc # "Run"
     /\ r.action = "CallerDecide" =>
-           IF r.arg[1] > Top(t).helpers THEN After(t).want = r.arg[1] ELSE After(t).pc = "Claim"
+           IF r.arg[1] > job[Top(t).j].helpers THEN After(t).want = r.arg[1] ELSE After(t).pc = "Claim"
+    /\ r.action = "CallerWake" => After(t).more = r.arg[1]
     /\ r.action = "CallerPublish" /\ r.arg[1] # 0 => After(t).k = r.arg[1]
     /\ r.action = "CallerPublish" /\ r.arg[1] = 0 => After(t).pc = "Claim"
     \* a wake wakes as many sleepers as the system said it woke
@@ -63,6 +68,7 @@ Matched(r) ==
     /\ stack[t] # <<>>
     /\ \/ Action(Top(t)) = r.action /\ Step(t)
        \/ r.action = "WorkerExit" /\ Idle(t)
+       \/ r.action = "WorkerYield" /\ Action(Top(t)) = "WorkerClaim" /\ WorkerYield(t, Top(t))
     /\ SameState(r)
     /\ (stack'[t] # <<>> => SameChoice(t, r))
 

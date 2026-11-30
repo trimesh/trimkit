@@ -4,9 +4,10 @@
 // `callers` threads, `calls` calls of `items` items each on the real pool,
 // round after round a mix of Coarse calls, Measured calls long enough to be
 // shared and ones too short to be (round 0 then waits until its workers exit
-// idle, and calls once more; the last round is one caller whose poll says
-// stop, once), then writes every step the pool took as TraceLog.tla, and
-// prints the constants the model needs to replay it
+// idle, and calls once more; round 7 is one caller whose poll says stop,
+// once; round 8 is a caller on every core, see fill_every_core), then writes
+// every step the pool took as TraceLog.tla, and prints the constants the
+// model needs to replay it
 #define TRIMKIT_TRACE 1
 #include "parallel.hpp"
 
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -61,6 +63,84 @@ void call(std::size_t items, int kind, bool polled) {
     }
 }
 
+// The round with a caller on every core, which the other rounds reach only
+// by chance: each step here waits for the one before, so every log of it
+// holds a worker giving up its core (Yield), then joining with none free.
+// The first call shares its two items with a worker, which holds its item. A
+// second call shares too, while a core is still free, which moves the wake.
+// Then the rest enter, one a core, each holding its first item: a thread more
+// than there are cores is busy. The worker's item ends, it gives up its core
+// at its next claim, finds the wake moved, joins the first call again, takes
+// no core, and sleeps. Then every caller lets go. It needs 4 cores: on 3 the
+// second call finds none free, and the wake never moves
+struct EveryCoreBusy {
+    std::atomic<bool> worker_inside{false};
+    std::atomic<std::uint32_t> callers_inside{0};
+    std::atomic<bool> full{false};
+    std::atomic<bool> released{false};
+};
+
+template <typename Ready>
+void wait_for(const Ready& ready) {
+    while (!ready()) {
+        std::this_thread::yield();
+    }
+}
+
+// how many steps named `action` the log holds so far
+std::size_t steps_logged(std::string_view action) {
+    while (parallel::trace_log.locked.exchange(true)) {
+    }
+    std::size_t steps = 0;
+    for (std::size_t i = 0; i < parallel::trace_log.size; i++) {
+        steps += parallel::trace_log.records[i].action == action ? 1 : 0;
+    }
+    parallel::trace_log.locked.store(false);
+    return steps;
+}
+
+void fill_every_core(std::uint32_t callers) {
+    EveryCoreBusy busy;
+    const auto caller = [&busy](std::uint32_t number, parallel::ItemCost cost) {
+        parallel::trace_thread = number;
+        std::atomic<int> ran[2] = {};
+        const auto failure = parallel::for_each_range(
+            2,
+            [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; i++) {
+                    ran[i].fetch_add(1, std::memory_order_relaxed);
+                    if (parallel::thread_index() == 0) {
+                        busy.callers_inside.fetch_add(1);
+                        wait_for([&] { return busy.released.load(); });
+                    } else {
+                        busy.worker_inside.store(true);
+                        wait_for([&] { return busy.full.load(); });
+                    }
+                }
+            },
+            cost);
+        if (failure || ran[0].load() != 1 || ran[1].load() != 1) {
+            std::fprintf(stderr, "a call didn't run every item once\n");
+            std::exit(2);
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.emplace_back(caller, 1, parallel::ItemCost::Coarse);
+    wait_for([&] { return busy.worker_inside.load(); });
+    threads.emplace_back(caller, 2, parallel::ItemCost::Coarse);
+    wait_for([&] { return busy.callers_inside.load() == 2; });
+    for (std::uint32_t c = 2; c < callers; c++) {
+        threads.emplace_back(caller, c + 1, parallel::ItemCost::Measured);
+    }
+    wait_for([&] { return busy.callers_inside.load() == callers; });
+    busy.full.store(true);
+    wait_for([] { return steps_logged("WorkerYield") >= 2; });
+    busy.released.store(true);
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+}
+
 void print_log(std::FILE* out) {
     std::fprintf(out, "---- MODULE TraceLog ----\n\\* Written by check/verify/tla/trace.cpp from a traced run.\nLog == <<\n");
     for (std::size_t i = 0; i < parallel::trace_log.size; i++) {
@@ -77,7 +157,8 @@ void print_log(std::FILE* out) {
         for (std::size_t s = 0; s < parallel::SLOTS; s++) {
             std::fprintf(out, "%s%u", s == 0 ? "" : ", ", r.left[s]);
         }
-        std::fprintf(out, ">>, wake |-> %u, spinning |-> %u, live |-> %u]\n", r.wake, r.spinning, r.live);
+        std::fprintf(out, ">>, wake |-> %u, spinning |-> %u, live |-> %u, busy |-> %u]\n", r.wake, r.spinning, r.live,
+                     r.busy);
     }
     std::fprintf(out, ">>\n====\n");
 }
@@ -89,21 +170,28 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: trace <callers> <calls> <items> <round> <TraceLog.tla>\n");
         return 1;
     }
-    const int calls = std::atoi(argv[2]);
-    const auto items = static_cast<std::size_t>(std::atoi(argv[3]));
     const int round = std::atoi(argv[4]);
     // the stopping round: one caller, so the poll that stops is the first
     // logged, as the model's is, and its first call Measured (kind 1), so that
     // poll is the one after its first range
     const bool stopping = round == 7;
-    const auto callers = stopping ? 1U : static_cast<std::uint32_t>(std::atoi(argv[1]));
+    // a caller on every core, each making one call of two items; with fewer
+    // than 4 cores, a round like the others
+    const bool every_core = round == 8 && parallel::worker_cap() >= 3;
+    const int calls = every_core ? 1 : std::atoi(argv[2]);
+    const auto items = every_core ? std::size_t{2} : static_cast<std::size_t>(std::atoi(argv[3]));
+    const auto callers =
+        stopping ? 1U : every_core ? parallel::worker_cap() + 1 : static_cast<std::uint32_t>(std::atoi(argv[1]));
     interrupt.store(stopping);
     std::vector<parallel::TraceRecord> records(std::size_t{1} << 20);
     parallel::trace_log.records = records.data();
     parallel::trace_log.capacity = records.size();
     parallel::trace_log.callers = callers;  // workers number themselves after the callers
     std::vector<std::thread> threads;
-    for (std::uint32_t c = 0; c < callers; c++) {
+    if (every_core) {
+        fill_every_core(callers);
+    }
+    for (std::uint32_t c = 0; c < callers && !every_core; c++) {
         threads.emplace_back([=] {
             parallel::trace_thread = c + 1;
             for (int k = 0; k < calls; k++) {
