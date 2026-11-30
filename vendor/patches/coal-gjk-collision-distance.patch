@@ -17,7 +17,7 @@ Not reported upstream yet; the same lines are in coal devel as pinned.
 
 --- a/include/coal/narrowphase/narrowphase.h
 +++ b/include/coal/narrowphase/narrowphase.h
-@@ -756,7 +756,12 @@
+@@ -687,7 +687,12 @@
      // this->cached_guess = this->gjk.ray;
      this->support_func_cached_guess = this->gjk.support_hint;
  

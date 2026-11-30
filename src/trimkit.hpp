@@ -9,6 +9,7 @@
 #include "sandbox/draco.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -553,6 +554,16 @@ struct CollisionRow {
     double points[6];
     double normal[3];
 };
+// Whether two triangles share a point, each three corners (x, y, z) in one
+// frame, by separating axes: two convex shapes are apart exactly when their
+// corners project to intervals that don't meet along some direction, and for
+// two triangles 17 are enough: each one's normal, each edge of one crossed
+// with each edge of the other, and each edge crossed with its own triangle's
+// normal. A triangle without area has no normal and parallel edges, so
+// between two of those every direction is zero and nothing tells them apart:
+// only for two with area. `collides` asks it of the triangles two meshes'
+// hierarchies bring together, and check/fuzz/collision.cpp of every pair
+bool triangles_share_a_point(const std::array<const double*, 3>& first, const std::array<const double*, 3>& second);
 class CollisionMesh;  // one mesh's hierarchy and convex shape, collision.cpp's own
 class CollisionMeshes {
 public:

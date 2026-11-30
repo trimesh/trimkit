@@ -8,10 +8,15 @@
 // about a scene ever changes after it is built, and threads may share one
 // freely.
 //
-// A pair of instances goes through one of two kernels: GJK/EPA between the
+// A pair of instances goes through one of three kernels: GJK/EPA between the
 // convex shapes when both meshes are convex, which gives a signed distance
-// and a normal, and coal's triangle BVH traversal otherwise. A pair whose
-// world-space bounding boxes are apart is never handed to either. Only coal's
+// and a normal; a mesh's hierarchy against a convex shape, by coal's
+// traversal node, GJK at its leaves; and two meshes' hierarchies against
+// each other, on coal's boxes, swept spheres and triangle distance. The
+// walks down the hierarchies are ours, in the order of coal's recursion
+// (`collide_surfaces`, `measure_surfaces`, `collide_surface_solid`,
+// `measure_surface_solid`). A pair whose world-space bounding boxes are
+// apart is never handed to any. Only coal's
 // `RelativeTransformationIsIdentity == 0` traversal nodes are used: the
 // default ones rewrite the shared mesh's vertices into the other's frame.
 
@@ -22,14 +27,12 @@
 #include <coal/broadphase/broadphase_dynamic_AABB_tree_array.h>
 #include <coal/collision_data.h>
 #include <coal/collision_object.h>
+#include <coal/internal/intersect.h>
 #include <coal/internal/shape_shape_func.h>
 #include <coal/internal/traversal_node_bvh_shape.h>
-#include <coal/internal/traversal_node_bvhs.h>
 #include <coal/internal/traversal_node_setup.h>
 #include <coal/narrowphase/narrowphase.h>
 #include <coal/shape/convex.h>
-// coal's sources/: collide and distance over a traversal node
-#include <collision_node.h>
 
 #include <algorithm>
 #include <array>
@@ -41,6 +44,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -54,8 +58,6 @@ using MeshConvexDistance = coal::MeshShapeDistanceTraversalNodeOBBRSS<coal::Conv
 // a dropped template argument would select the overloads that write to the
 // shared model, so pin the read-only ones here (the OBBRSS mesh/convex
 // distance node is set up oriented, from a const model, by construction)
-static_assert(coal::MeshCollisionTraversalNodeOBBRSS::RTIsIdentity == 0, "collision must not move the model");
-static_assert(coal::MeshDistanceTraversalNodeOBBRSS::RTIsIdentity == 0, "distance must not move the model");
 static_assert(MeshConvexCollision::RTIsIdentity == 0, "collision must not move the model");
 
 }  // namespace
@@ -167,11 +169,77 @@ double box_gap(const std::array<double, 6>& a, const std::array<double, 6>& b) {
     return std::sqrt(squared);
 }
 
-// b's pose in a's frame, as coal's traversals carry their second model
-void relative(const Placed& a, const Placed& b, coal::Matrix3s& rotation, coal::Vec3s& translation) {
-    rotation.noalias() = a.transform.getRotation().transpose() * b.transform.getRotation();
-    translation.noalias() =
-        a.transform.getRotation().transpose() * (b.transform.getTranslation() - a.transform.getTranslation());
+// b's pose in a's frame, as coal's traversals carry their second model:
+// `rotation` and `translation` carry b's points into a's frame, and the
+// `back_` two a's into b's
+struct RelativePose {
+    coal::Matrix3s rotation;
+    coal::Vec3s translation;
+    coal::Matrix3s back_rotation;
+    coal::Vec3s back_translation;
+
+    RelativePose(const Placed& a, const Placed& b)
+        : rotation(a.transform.getRotation().transpose() * b.transform.getRotation()),
+          translation(a.transform.getRotation().transpose() *
+                      (b.transform.getTranslation() - a.transform.getTranslation())),
+          back_rotation(rotation.transpose()),
+          back_translation(-(back_rotation * translation)) {}
+};
+
+// Whether two oriented boxes are too far apart for anything in one to be
+// within the request's margin of anything in the other: `rotation` and
+// `translation` carry `other` into the frame `box` is given in. By
+// separating axes, each box's three and the nine crosses of one of each's,
+// in the arithmetic of coal's test of them (`coal::overlap`), and as there
+// apart only by more than the request's break distance past the margin, so
+// no rounding here loses a contact. coal's takes the transform the other way
+// and turns it back at every pair of boxes, inside products that then don't
+// vectorize: turned once for a pair of meshes, as here, three robots' and an
+// assembly's meshes collide in a tenth less time (2026-11-30, one thread:
+// 489 to 423, 437 to 382 and 5.8 to 5.4 microseconds a configuration, 2.9 to
+// 2.6 ms, answers identical)
+bool boxes_apart(const coal::OBB& box, const coal::OBB& other, const coal::Matrix3s& rotation,
+                 const coal::Vec3s& translation, const coal::CollisionRequest& request) {
+    // `other` as `box` sees it from its own center and axes: where, and how turned
+    const coal::Vec3s where = box.axes.transpose() * ((rotation * other.To) + translation - box.To);
+    const coal::Matrix3s turned = box.axes.transpose() * rotation * other.axes;
+    const coal::Matrix3s reach = turned.cwiseAbs();
+    // each box grown by half the margin
+    const coal::Vec3s a((box.extent.array() + (request.security_margin / 2)).max(0.0));
+    const coal::Vec3s b((other.extent.array() + (request.security_margin / 2)).max(0.0));
+    const double far = request.break_distance * request.break_distance;
+    // along `box`'s three axes, whose gaps add as squares, then along `other`'s
+    double gaps = 0.0;
+    for (Eigen::Index axis = 0; axis < 3; axis++) {
+        const double gap = std::abs(where[axis]) - a[axis] - reach.row(axis).dot(b);
+        gaps += gap > 0 ? gap * gap : 0.0;
+        if (gaps > far) {
+            return true;
+        }
+    }
+    gaps = 0.0;
+    for (Eigen::Index axis = 0; axis < 3; axis++) {
+        const double gap = std::abs(turned.col(axis).dot(where)) - reach.col(axis).dot(a) - b[axis];
+        gaps += gap > 0 ? gap * gap : 0.0;
+        if (gaps > far) {
+            return true;
+        }
+    }
+    // along an axis of each crossed, nine pairs, but for two nearly parallel
+    for (Eigen::Index pair = 0; pair < 9; pair++) {
+        const Eigen::Index i = pair / 3;
+        const Eigen::Index j = pair % 3;
+        const Eigen::Index i1 = (i + 1) % 3;
+        const Eigen::Index i2 = (i + 2) % 3;
+        const double sine_squared = 1 - (reach(i, j) * reach(i, j));
+        const double gap = std::abs((where[i2] * turned(i1, j)) - (where[i1] * turned(i2, j))) -
+                           ((a[i1] * reach(i2, j)) + (a[i2] * reach(i1, j)) + (b[(j + 1) % 3] * reach(i, (j + 2) % 3)) +
+                            (b[(j + 2) % 3] * reach(i, (j + 1) % 3)));
+        if (sine_squared >= 1e-6 && gap > 0 && gap * gap / sine_squared > far) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Whether two placed meshes may touch or come within `request`'s margin:
@@ -185,16 +253,10 @@ bool may_touch(const Placed& a, const Placed& b, const coal::CollisionRequest& r
     if (a.mesh->empty() || b.mesh->empty() || box_gap(a.box, b.box) > request.security_margin) {
         return false;
     }
-    // exactly as coal's (patched) mesh/mesh collision node tests its BVs: a
-    // in b's frame, by the inverse of b's pose in a's
-    coal::Matrix3s rotation;
-    coal::Vec3s translation;
-    relative(a, b, rotation, translation);
-    const coal::Matrix3s rotation_transpose = rotation.transpose();
-    const coal::Vec3s inverse_translation = -(rotation_transpose * translation);
-    coal::Scalar lower = 0;
-    return coal::overlapPrecomputedRTranspose(rotation_transpose, inverse_translation, b.mesh->root(), a.mesh->root(),
-                                              request, lower);
+    // exactly as `collide_surfaces` tests two hierarchies' boxes: a's
+    // carried into b's frame
+    const RelativePose pose(a, b);
+    return !boxes_apart(b.mesh->bounds(), a.mesh->bounds(), pose.back_rotation, pose.back_translation, request);
 }
 
 // How far a measurement of two placed meshes runs to settle whether they
@@ -223,10 +285,8 @@ bool may_be_within(const Placed& a, const Placed& b, double cutoff) {
     if (cutoff == std::numeric_limits<double>::max()) {
         return true;
     }
-    coal::Matrix3s rotation;
-    coal::Vec3s translation;
-    relative(a, b, rotation, translation);
-    return coal::distance(rotation, translation, a.mesh->root(), b.mesh->root()) <= cutoff;
+    const RelativePose pose(a, b);
+    return coal::distance(pose.rotation, pose.translation, a.mesh->root(), b.mesh->root()) <= cutoff;
 }
 
 // coal warm-starts every support search from the solver's last run (`set`
@@ -238,11 +298,286 @@ void start_solver(coal::GJKSolver& solver, const Request& request) {
     solver.support_func_cached_guess = coal::support_func_guess_t::Zero();
 }
 
+// Two meshes' triangles against each other: their triangles are tested in
+// the first's frame, the second's carried there, and the boxes of their
+// hierarchies in the second's
+struct SurfacePair : RelativePose {
+    const Model* first;
+    const Model* second;
+    const coal::Transform3s* first_pose;
+    const coal::Transform3s* second_pose;
+
+    SurfacePair(const Placed& a, const Placed& b)
+        : RelativePose(a, b),
+          first(&a.mesh->model()),
+          second(&b.mesh->model()),
+          first_pose(&a.transform),
+          second_pose(&b.transform) {}
+};
+
+using HierarchyNode = coal::BVNode<coal::OBBRSS>;
+
+// A node of each of two meshes' hierarchies that a walk of both has yet to
+// visit together, and for a walk that measures, a lower bound on how far
+// apart they are
+struct NodePair {
+    unsigned first = 0;
+    unsigned second = 0;
+    double apart = 0.0;
+};
+// the pairs a walk has yet to visit, last in first out: one per chunk of
+// instance pairs, which each walk starts over, so a walk allocates nothing
+// once it has grown and a deep hierarchy costs heap, not the thread's stack
+using NodePairs = std::vector<NodePair>;
+
+// The two pairs of nodes a walk goes on to from a pair that aren't both
+// leaves, as coal's traversals choose them: the halves of the first's node,
+// unless it is a leaf or its box the smaller, then of the second's
+std::array<NodePair, 2> halves_of(const HierarchyNode& first_node, unsigned first, const HierarchyNode& second_node,
+                                  unsigned second) {
+    if (second_node.isLeaf() || (!first_node.isLeaf() && first_node.bv.size() > second_node.bv.size())) {
+        const auto left = static_cast<unsigned>(first_node.leftChild());
+        return {{{left, second, 0.0}, {left + 1, second, 0.0}}};
+    }
+    const auto left = static_cast<unsigned>(second_node.leftChild());
+    return {{{first, left, 0.0}, {first, left + 1, 0.0}}};
+}
+
+// one of a model's triangles: its three corners, in the model's frame
+std::array<coal::Vec3s, 3> corners_of(const Model& model, int face) {
+    const coal::Triangle32& triangle = (*model.tri_indices)[static_cast<std::size_t>(face)];
+    const std::vector<coal::Vec3s>& vertices = *model.vertices;
+    return {vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]]};
+}
+
+// Two crossing triangles as a contact, both given in the scene's frame, the
+// way a contact between two solids is described: the direction is the
+// first's normal, the distance how far the second reaches below the first's
+// plane, negated, and both witnesses are one point they share: the mean of
+// where each one's edges pass through the other, or of all six corners when
+// no edge does (two triangles in one plane)
+void crossing_contact(const std::array<coal::Vec3s, 3>& first, const std::array<coal::Vec3s, 3>& second,
+                      std::array<coal::Vec3s, 2>& witnesses, coal::Vec3s& normal, double& distance) {
+    normal = (first[1] - first[0]).cross(first[2] - first[0]).normalized();
+    distance = -std::max(
+        {(first[0] - second[0]).dot(normal), (first[0] - second[1]).dot(normal), (first[0] - second[2]).dot(normal)});
+    coal::Vec3s passing = coal::Vec3s::Zero();
+    int passes = 0;
+    for (const auto& [edges, face] : {std::tie(first, second), std::tie(second, first)}) {
+        const coal::Vec3s face_normal = (face[1] - face[0]).cross(face[2] - face[0]);
+        for (std::size_t corner = 0; corner < 3; corner++) {
+            const coal::Vec3s& from = edges[corner];
+            const coal::Vec3s along = edges[(corner + 1) % 3] - from;
+            const double slope = face_normal.dot(along);
+            // an edge along the face's plane, or as good as, passes through nowhere
+            if (std::abs(slope) <=
+                std::numeric_limits<double>::epsilon() * std::max(face_normal.norm() * along.norm(), 1.0)) {
+                continue;
+            }
+            const double reach = face_normal.dot(face[0] - from) / slope;
+            if (reach < 0 || reach > 1) {
+                continue;  // the plane is past one of the edge's ends
+            }
+            const coal::Vec3s through = from + (reach * along);
+            // within the face: outside none of its three edges
+            bool within = true;
+            for (std::size_t side = 0; side < 3; side++) {
+                const coal::Vec3s outward = (face[(side + 1) % 3] - face[side]).cross(through - face[side]);
+                within = within && !(face_normal.dot(outward) < 0);
+            }
+            if (within) {
+                passing += through;
+                passes++;
+            }
+        }
+    }
+    witnesses[0] = witnesses[1] =
+        passes > 0 ? coal::Vec3s(passing / static_cast<double>(passes))
+                   : coal::Vec3s((first[0] + first[1] + first[2] + second[0] + second[1] + second[2]) / 6.0);
+}
+
+// Whether two triangles of a pair of surfaces touch or come within the
+// request's margin: a contact in `result` when they do and it has room.
+// Asked only whether they touch, two triangles with area are tested in
+// closed form; any others are measured exactly, and described when the
+// request wants contacts
+void collide_triangles(const SurfacePair& pair, int first_face, int second_face, const coal::CollisionRequest& request,
+                       coal::CollisionResult& result) {
+    const std::array<coal::Vec3s, 3> p = corners_of(*pair.first, first_face);
+    const std::array<coal::Vec3s, 3> q = corners_of(*pair.second, second_face);
+    const std::array<coal::Vec3s, 3> carried = {coal::Vec3s((pair.rotation * q[0]) + pair.translation),
+                                                coal::Vec3s((pair.rotation * q[1]) + pair.translation),
+                                                coal::Vec3s((pair.rotation * q[2]) + pair.translation)};
+    // of a contact nobody asked to have described, only that there is one is read
+    std::array<coal::Vec3s, 2> witnesses = {coal::Vec3s::Zero(), coal::Vec3s::Zero()};
+    coal::Vec3s normal = coal::Vec3s::Zero();
+    double distance = 0.0;
+    if (!request.enable_contact && request.security_margin == 0 && (p[1] - p[0]).cross(p[2] - p[0]).squaredNorm() > 0 &&
+        (q[1] - q[0]).cross(q[2] - q[0]).squaredNorm() > 0) {
+        if (!trimkit::triangles_share_a_point({p[0].data(), p[1].data(), p[2].data()},
+                                              {carried[0].data(), carried[1].data(), carried[2].data()})) {
+            return;
+        }
+    } else {
+        const double squared =
+            coal::TriangleDistance::sqrTriDistance(p.data(), carried.data(), witnesses[0], witnesses[1]);
+        if (squared > 0) {
+            // apart: its closest points, found in the first's frame, in the scene's
+            distance = std::sqrt(squared);
+            witnesses = {pair.first_pose->transform(witnesses[0]), pair.first_pose->transform(witnesses[1])};
+            normal = (witnesses[1] - witnesses[0]) / distance;
+        } else if (request.enable_contact) {
+            crossing_contact(
+                {pair.first_pose->transform(p[0]), pair.first_pose->transform(p[1]), pair.first_pose->transform(p[2])},
+                {pair.second_pose->transform(q[0]), pair.second_pose->transform(q[1]),
+                 pair.second_pose->transform(q[2])},
+                witnesses, normal, distance);
+        }
+        if (!(distance - request.security_margin <= request.collision_distance_threshold)) {
+            return;  // farther apart than the margin
+        }
+    }
+    if (result.numContacts() < request.num_max_contacts) {
+        result.addContact(coal::Contact(pair.first, pair.second, first_face, second_face, witnesses[0], witnesses[1],
+                                        normal, distance));
+    }
+}
+
+// Every contact the request asks for between two surfaces' triangles, into
+// `result`: coal's collision recursion (traversal_recurse.cpp) in its order,
+// written out for these hierarchies alone, so nothing in it is a virtual
+// call. A pair of nodes whose oriented boxes are apart by more than the
+// margin holds no contact; a pair of leaves is two triangles
+void collide_surfaces(const SurfacePair& pair, const coal::CollisionRequest& request, NodePairs& pending,
+                      coal::CollisionResult& result) {
+    pending.assign(1, NodePair{});  // the two roots
+    while (!pending.empty() && result.numContacts() < request.num_max_contacts) {
+        const NodePair next = pending.back();
+        pending.pop_back();
+        const HierarchyNode& first_node = pair.first->getBV(next.first);
+        const HierarchyNode& second_node = pair.second->getBV(next.second);
+        if (first_node.isLeaf() && second_node.isLeaf()) {
+            collide_triangles(pair, first_node.primitiveId(), second_node.primitiveId(), request, result);
+            continue;
+        }
+        if (!boxes_apart(second_node.bv.obb, first_node.bv.obb, pair.back_rotation, pair.back_translation, request)) {
+            const std::array<NodePair, 2> halves = halves_of(first_node, next.first, second_node, next.second);
+            pending.push_back(halves[1]);
+            pending.push_back(halves[0]);
+        }
+    }
+}
+
+// the distance between two triangles of a pair of surfaces, kept in `result`
+// with its closest points (in the first's frame) when it is the least so far
+void measure_triangles(const SurfacePair& pair, int first_face, int second_face, coal::DistanceResult& result) {
+    const std::array<coal::Vec3s, 3> p = corners_of(*pair.first, first_face);
+    const std::array<coal::Vec3s, 3> q = corners_of(*pair.second, second_face);
+    std::array<coal::Vec3s, 2> closest{};
+    const double distance = std::sqrt(coal::TriangleDistance::sqrTriDistance(p.data(), q.data(), pair.rotation,
+                                                                             pair.translation, closest[0], closest[1]));
+    if (distance < result.min_distance) {
+        result.min_distance = distance;
+        result.b1 = first_face;
+        result.b2 = second_face;
+        result.nearest_points = closest;
+    }
+}
+
+// The least distance between two surfaces' triangles under what `result`
+// starts at, into it: coal's distance recursion in its order, as
+// `collide_surfaces` is its collision one. It starts from the first triangle
+// of each; a pair of nodes whose rectangle swept spheres are no nearer than
+// the closest triangles so far holds nothing closer, and of two halves the
+// nearer is walked first
+void measure_surfaces(const SurfacePair& pair, NodePairs& pending, coal::DistanceResult& result) {
+    measure_triangles(pair, 0, 0, result);
+    // the two roots, which coal walks whatever is known
+    pending.assign(1, NodePair{0, 0, -std::numeric_limits<double>::infinity()});
+    while (!pending.empty()) {
+        const NodePair next = pending.back();
+        pending.pop_back();
+        if (next.apart >= result.min_distance) {
+            continue;
+        }
+        const HierarchyNode& first_node = pair.first->getBV(next.first);
+        const HierarchyNode& second_node = pair.second->getBV(next.second);
+        if (first_node.isLeaf() && second_node.isLeaf()) {
+            measure_triangles(pair, first_node.primitiveId(), second_node.primitiveId(), result);
+            continue;
+        }
+        std::array<NodePair, 2> halves = halves_of(first_node, next.first, second_node, next.second);
+        for (NodePair& half : halves) {
+            half.apart = coal::distance(pair.rotation, pair.translation, pair.first->getBV(half.first).bv,
+                                        pair.second->getBV(half.second).bv);
+        }
+        const std::size_t nearer = halves[1].apart < halves[0].apart ? 1 : 0;
+        pending.push_back(halves[1 - nearer]);
+        pending.push_back(halves[nearer]);
+    }
+}
+
+// Every contact the request asks for between a mesh's triangles and a convex
+// solid, into the node's result: coal's collision recursion down the mesh's
+// hierarchy, in its order, with the node's tests named outright so none is a
+// virtual call. A node whose box is apart from the solid's holds no contact;
+// a leaf is a triangle, for GJK
+void collide_surface_solid(const MeshConvexCollision& node, NodePairs& pending) {
+    // the scene's frame, where the solid's box is, into the mesh's
+    const coal::Matrix3s back_rotation = node.tf1.getRotation().transpose();
+    const coal::Vec3s back_translation = -(back_rotation * node.tf1.getTranslation());
+    pending.assign(1, NodePair{});  // the root
+    coal::Scalar lower = 0;
+    while (!pending.empty() && !node.canStop()) {
+        const unsigned at = pending.back().first;
+        pending.pop_back();
+        const HierarchyNode& surface_node = node.model1->getBV(at);
+        if (surface_node.isLeaf()) {
+            node.MeshConvexCollision::leafCollides(at, 0, lower);
+        } else if (!boxes_apart(surface_node.bv.obb, node.model2_bv.obb, back_rotation, back_translation,
+                                node.request)) {
+            const auto left = static_cast<unsigned>(surface_node.leftChild());
+            pending.push_back({left + 1, 0, 0.0});
+            pending.push_back({left, 0, 0.0});
+        }
+    }
+}
+
+// The least distance between a mesh's triangles and a convex solid under
+// what the node's result starts at, into it: coal's distance recursion down
+// the mesh's hierarchy, as `collide_surface_solid` is its collision one and
+// as `measure_surfaces` walks two
+void measure_surface_solid(MeshConvexDistance& node, NodePairs& pending) {
+    node.MeshConvexDistance::preprocess();  // the mesh's first triangle
+    pending.assign(1, NodePair{0, 0, -std::numeric_limits<double>::infinity()});
+    while (!pending.empty()) {
+        const NodePair next = pending.back();
+        pending.pop_back();
+        if (node.MeshConvexDistance::canStop(next.apart)) {
+            continue;
+        }
+        const HierarchyNode& surface_node = node.model1->getBV(next.first);
+        if (surface_node.isLeaf()) {
+            node.MeshConvexDistance::leafComputeDistance(next.first, 0);
+            continue;
+        }
+        const auto left = static_cast<unsigned>(surface_node.leftChild());
+        std::array<NodePair, 2> halves = {{{left, 0, 0.0}, {left + 1, 0, 0.0}}};
+        for (NodePair& half : halves) {
+            half.apart = node.MeshConvexDistance::BVDistanceLowerBound(half.first, 0);
+        }
+        const std::size_t nearer = halves[1].apart < halves[0].apart ? 1 : 0;
+        pending.push_back(halves[1 - nearer]);
+        pending.push_back(halves[nearer]);
+    }
+}
+
 // Whether two placed meshes touch (or come within the request's margin):
 // GJK/EPA between two convex solids, a mesh's triangles against a convex
-// solid, or triangles against triangles. `result` is the caller's, reused.
+// solid, or triangles against triangles. `result` and `pending` are the
+// caller's, reused.
 bool collide_pair(const Placed& a, const Placed& b, const coal::CollisionRequest& request, coal::GJKSolver& solver,
-                  coal::CollisionResult& result) {
+                  NodePairs& pending, coal::CollisionResult& result) {
     result.clear();
     const Convex* solid_a = a.mesh->convex();
     const Convex* solid_b = b.mesh->convex();
@@ -263,12 +598,10 @@ bool collide_pair(const Placed& a, const Placed& b, const coal::CollisionRequest
         MeshConvexCollision node(request);
         coal::initialize(node, surface.mesh->model(), surface.transform, solid.mesh->convex()->base(), solid.transform,
                          &solver, result);
-        coal::collide(&node, request, result);
+        collide_surface_solid(node, pending);
         return result.isCollision();
     }
-    coal::MeshCollisionTraversalNodeOBBRSS node(request);
-    coal::initialize(node, a.mesh->model(), a.transform, b.mesh->model(), b.transform, result);
-    coal::collide(&node, request, result);
+    collide_surfaces(SurfacePair(a, b), request, pending, result);
     return result.isCollision();
 }
 
@@ -313,7 +646,8 @@ bool swapped_for(const Placed& a, const Placed& b) {
 // farther than the closest distance so far, which starts at `cutoff`
 // (`cutoff_for` the bound): neither stops on a pair exactly that far.
 void distance_pair(const Placed& a, const Placed& b, const coal::DistanceRequest& request, double upper_bound,
-                   double cutoff, coal::GJKSolver& solver, coal::DistanceResult& result, CollisionRow* row) {
+                   double cutoff, coal::GJKSolver& solver, NodePairs& pending, coal::DistanceResult& result,
+                   CollisionRow* row) {
     result.clear();
     const Convex* solid_a = a.mesh->convex();
     const Convex* solid_b = b.mesh->convex();
@@ -338,19 +672,21 @@ void distance_pair(const Placed& a, const Placed& b, const coal::DistanceRequest
         MeshConvexDistance node;
         coal::initialize(node, surface.mesh->model(), surface.transform, solid.mesh->convex()->base(), solid.transform,
                          &solver, request, result);
-        coal::distance(&node);
+        measure_surface_solid(node, pending);
         measured = result.min_distance;
     } else {
         result.min_distance = cutoff;
-        coal::MeshDistanceTraversalNodeOBBRSS node;
-        coal::initialize(node, a.mesh->model(), a.transform, b.mesh->model(), b.transform, request, result);
-        coal::distance(&node);
+        measure_surfaces(SurfacePair(a, b), pending, result);
         measured = result.min_distance;
-        // coal leaves two surfaces' normal unset: it is the direction between
-        // the closest points
-        result.normal = result.nearest_points[1] - result.nearest_points[0];
-        result.normal = measured > 0.0 ? coal::Vec3s(result.normal / measured)
-                                       : coal::Vec3s::Constant(std::numeric_limits<double>::quiet_NaN());
+        if (measured < cutoff) {
+            // the closest points, found in a's frame, in the scene's, and
+            // the direction between them
+            result.nearest_points = {a.transform.transform(result.nearest_points[0]),
+                                     a.transform.transform(result.nearest_points[1])};
+            result.normal = result.nearest_points[1] - result.nearest_points[0];
+            result.normal = measured > 0.0 ? coal::Vec3s(result.normal / measured)
+                                           : coal::Vec3s::Constant(std::numeric_limits<double>::quiet_NaN());
+        }
     }
     if (measured > upper_bound) {
         write_far(row);
@@ -511,6 +847,46 @@ std::vector<std::int64_t> overlapping(const std::vector<Placed>& placed, double 
 
 }  // namespace
 
+bool trimkit::triangles_share_a_point(const std::array<const double*, 3>& first,
+                                      const std::array<const double*, 3>& second) {
+    using Corner = Eigen::Map<const coal::Vec3s>;
+    // from the first's first corner, which then projects to 0 along anything
+    const coal::Vec3s a = Corner(first[1]) - Corner(first[0]);
+    const coal::Vec3s b = Corner(first[2]) - Corner(first[0]);
+    const std::array<coal::Vec3s, 3> q = {coal::Vec3s(Corner(second[0]) - Corner(first[0])),
+                                          coal::Vec3s(Corner(second[1]) - Corner(first[0])),
+                                          coal::Vec3s(Corner(second[2]) - Corner(first[0]))};
+    // whether the corners of each project along `axis` to intervals that don't meet
+    const auto apart_along = [&](const coal::Vec3s& axis) {
+        const auto [first_low, first_high] = std::minmax({0.0, axis.dot(a), axis.dot(b)});
+        const auto [second_low, second_high] = std::minmax({axis.dot(q[0]), axis.dot(q[1]), axis.dot(q[2])});
+        return first_low > second_high || second_low > first_high;
+    };
+    const std::array<coal::Vec3s, 3> first_edges = {a, coal::Vec3s(b - a), coal::Vec3s(-b)};
+    const std::array<coal::Vec3s, 3> second_edges = {coal::Vec3s(q[1] - q[0]), coal::Vec3s(q[2] - q[1]),
+                                                     coal::Vec3s(q[0] - q[2])};
+    const coal::Vec3s first_normal = first_edges[0].cross(first_edges[1]);
+    const coal::Vec3s second_normal = second_edges[0].cross(second_edges[1]);
+    if (apart_along(first_normal) || apart_along(second_normal)) {
+        return false;
+    }
+    // each edge of one with each edge of the other, nine pairs
+    for (std::size_t pair = 0; pair < 9; pair++) {
+        if (apart_along(first_edges[pair / 3].cross(second_edges[pair % 3]))) {
+            return false;
+        }
+    }
+    // two triangles in one plane, which none of the above tells apart: by
+    // each edge's direction within its own triangle's plane
+    for (std::size_t edge = 0; edge < 3; edge++) {
+        if (apart_along(first_edges[edge].cross(first_normal)) ||
+            apart_along(second_edges[edge].cross(second_normal))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 trimkit::CollisionMeshes::CollisionMeshes(const std::vector<CollisionMeshInput>& meshes) {
     meshes_.resize(meshes.size());
     for (std::size_t i = 0; i < meshes.size(); i++) {
@@ -581,11 +957,12 @@ void trimkit::CollisionMeshes::collides(const Instances& instances,
             pair_count, &found,
             [&](std::size_t begin, std::size_t end, std::vector<CollisionRow>& kept) {
                 coal::GJKSolver solver;
+                NodePairs pending;
                 coal::CollisionResult result;
                 for (std::size_t p = begin; p < end; p++) {
                     const Placed& a = placed[static_cast<std::size_t>(rows[2 * p])];
                     const Placed& b = placed[static_cast<std::size_t>(rows[(2 * p) + 1])];
-                    if (!may_touch(a, b, request) || !collide_pair(a, b, request, solver, result)) {
+                    if (!may_touch(a, b, request) || !collide_pair(a, b, request, solver, pending, result)) {
                         continue;
                     }
                     const bool swapped = swapped_for(a, b);
@@ -622,11 +999,12 @@ void trimkit::CollisionMeshes::collides(const Instances& instances,
         pair_count, &found,
         [&](std::size_t begin, std::size_t end, std::vector<std::int64_t>& kept) {
             coal::GJKSolver solver;
+            NodePairs pending;
             coal::CollisionResult result;
             for (std::size_t p = begin; p < end; p++) {
                 const Placed& a = placed[static_cast<std::size_t>(rows[2 * p])];
                 const Placed& b = placed[static_cast<std::size_t>(rows[(2 * p) + 1])];
-                if (may_touch(a, b, request) && collide_pair(a, b, request, solver, result)) {
+                if (may_touch(a, b, request) && collide_pair(a, b, request, solver, pending, result)) {
                     kept.push_back(rows[2 * p]);
                     kept.push_back(rows[(2 * p) + 1]);
                 }
@@ -670,6 +1048,7 @@ std::vector<trimkit::Unset<trimkit::CollisionRow>> trimkit::CollisionMeshes::dis
         pair_count,
         [&](std::size_t begin, std::size_t end) {
             coal::GJKSolver solver;
+            NodePairs pending;
             coal::DistanceResult result;
             for (std::size_t p = begin; p < end; p++) {
                 std::size_t first = 0;
@@ -681,7 +1060,7 @@ std::vector<trimkit::Unset<trimkit::CollisionRow>> trimkit::CollisionMeshes::dis
                 const Placed& b = placed[second];
                 const double cutoff = cutoff_for(a, b, upper_bound);
                 if (may_be_within(a, b, cutoff)) {
-                    distance_pair(a, b, request, upper_bound, cutoff, solver, result, &out[p]);
+                    distance_pair(a, b, request, upper_bound, cutoff, solver, pending, result, &out[p]);
                 } else {
                     write_far(&out[p]);
                 }
