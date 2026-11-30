@@ -201,6 +201,37 @@ def test_flat_mesh_with_spatial_splits():
     assert (np.abs(distances - origins[:, 2]) <= np.spacing(origins[:, 2])).all()
 
 
+def test_failed_spatial_split_keeps_its_faces():
+    # the spatial-split builder gives up on a split that leaves every triangle
+    # on one side, and makes a leaf of them: that leaf started where they had
+    # been, not where the split had moved them, and lost faces, until a
+    # vendored patch. Twelve triangles in two boxes, which no plane sorts by
+    # centre, and a needle of no area past their end, one ulp off straight,
+    # whose tip is counted as the far side and holds nothing
+    pages = np.array(
+        [[(0, 0, 0), (4, 0, 4), (0.5 + 0.5 * j, 13.75, 3.5 - 0.5 * j)] for j in range(6)]
+        + [[(0, 3.5, 4), (4, 3.5, 0), (0.75 + 0.5 * j, 13.75, 0.75 + 0.5 * j)] for j in range(6)],
+        dtype=float,
+    )
+    needle = np.array([(2.25, 0.25, 2.25), (2.25, 16, 2.25), (2.25, 16, 2.25)], dtype=float)
+    # over 100k triangles takes that builder: the same cluster on a grid, far
+    # apart, and at whole numbers so each is binned exactly as the others
+    count = 100_000 // 13 + 1
+    at = 64.0 * np.argwhere(np.ones((20, 20, 20), dtype=bool))[:count]
+    pages = (at[:, None, None] + pages).reshape(-1, 3, 3)
+    needles = at[:, None] + needle
+    needles[:, 1:, 2] = np.nextafter(needles[:, 1:, 2], np.inf)
+    vertices = np.concatenate([pages, needles]).reshape(-1, 3)
+    faces = np.arange(len(vertices), dtype=np.int64).reshape(-1, 3)
+    assert len(faces) >= 100_000
+    # from just off the middle of each triangle, a ray at it hits it first
+    normals = np.cross(pages[:, 1] - pages[:, 0], pages[:, 2] - pages[:, 0])
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    origins = pages.mean(axis=1) + normals / 1024
+    _, faces_hit, _ = first_hits(scene_of(vertices, faces), origins, -normals)
+    assert np.array_equal(faces_hit, np.arange(len(pages), dtype=np.int64))
+
+
 def _transforms(rng, k):
     # random rotations, non-uniform scales and translations
     out = np.tile(np.eye(4), (k, 1, 1))

@@ -3404,6 +3404,12 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 			if (leftCount == 0 || rightCount == 0)
 			{
 				// spatial split failed. We shouldn't get here, but we do sometimes..
+				//// TRIMKIT PATCH: fix.failed-split-leaf
+				// trimkit (vendor/patches/tinybvh-failed-split-leaf.patch): the copy back above moved
+				// the fragments to the one side that got them all, so the leaf starts there: left
+				// where they had been, it lost faces and read slots this split never wrote
+				node.leftFirst = leftCount == 0 ? B : sliceStart;
+				//// TRIMKIT END PATCH
 				FinalizeLeaf( node );
 				node.aabbMin = tinybvh_min( bestLMin, bestRMin );
 				node.aabbMax = tinybvh_max( bestLMax, bestRMax );
