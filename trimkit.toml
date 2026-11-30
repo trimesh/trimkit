@@ -140,7 +140,7 @@ include = ["vendor/cdt/CDT/include"]
 repo = "kmammou/v-hacd"
 ref = "master"
 commit = "f900e42361491f525262d4825e758845e4969897"
-tree_sha256 = "2c55b14bc71e498948834d6db4c2196dee6345959b962da0d2396a394228bca1"
+tree_sha256 = "b1a74ef95257539f7541b6928e17d755bf343d04adfe3ee038fa7ece377bf90f"
 spdx = "BSD-3-Clause"
 keep = ["LICENSE"]
 include = ["vendor/vhacd/include"]
@@ -149,10 +149,9 @@ include = ["vendor/vhacd/include"]
 VHACD_DISABLE_THREADING = "its fan-outs run on the extension's one pool through vendor/patches/vhacd-parallel-for.patch: no thread pool of its own, no futures, no asynchronous implementation"
 
 [upstream.vhacd.patches]
-"vhacd-atomic-hull-counter.patch" = "71903c62b41004468d59ca933ec04d61994a261b0a947371438e500077a8debb"
+"vhacd-atomic-hull-counter.patch" = "9dcc1d8899c767ae2798a2f752f2d756f6d02754e3da6b33f588809f71cf68df"
 "vhacd-empty-volume.patch" = "a08755c85bf4cf930d9a18744667ff8a71a16980b1a21fb97479eb898400c18b"
-"vhacd-no-file-writers.patch" = "da953a7816ceabfb2e359f5fc1acd4a98b895c263b6a8acb8ff959080410bc7e"
-"vhacd-parallel-for.patch" = "ce18e16eb57fda392237d4496f74c83e2a1356a02d19ede397a1761db95f61c8"
+"vhacd-parallel-for.patch" = "000c111516becaad80d6f29c4122566231ef3e720ff239a90ad259fb7455f3db"
 
 [upstream.xatlas]
 repo = "jpcy/xatlas"

@@ -1304,6 +1304,9 @@ REACHING_ALLOWED = {
     },
     "src/cgroup.hpp": {("open", "*")},  # limits from /proc and /sys, read-only
     "src/platform.hpp": {("syscall", "*")},  # futex
+    # V-HACD's debug OBJ writers, which nothing calls: the linker drops them,
+    # and check_wheel.py refuses a wheel that imports fopen
+    "vendor/vhacd/include/VHACD.h": {("fopen", "*")},
 }
 
 

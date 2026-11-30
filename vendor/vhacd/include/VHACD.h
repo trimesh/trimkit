@@ -393,13 +393,6 @@ public:
         bool                m_asyncACD{ true };             // Whether or not to run asynchronously, taking advantage of additional cores
         uint32_t            m_minEdgeLength{ 2 };           // Once a voxel patch has an edge length of less than 2 on all 3 sides, we don't keep recursing
         bool                m_findBestPlane{ false };       // Whether or not to attempt to split planes along the best location. Experimental feature. False by default.
-        //// TRIMKIT PATCH: perf.parallel-for
-        // trimkit (vendor/patches/vhacd-parallel-for.patch): the caller's own fan-out, if it has one: runs
-        // body(bodyContext, begin, end) over [0, count) on whatever threads it likes and returns once every item
-        // ran, in place of the thread pool Compute would otherwise start. Null runs every fan-out in order here.
-        void              (*m_parallelFor)(void* context, size_t count, void (*body)(void* bodyContext, size_t begin, size_t end), void* bodyContext){ nullptr };
-        void*               m_parallelForContext{ nullptr };
-        //// TRIMKIT END PATCH
     };
 
     /**
@@ -3844,11 +3837,6 @@ public:
 
     uint32_t GetVCount() const;
 
-    //// TRIMKIT PATCH: fix.no-file-writers
-    // trimkit (vendor/patches/vhacd-no-file-writers.patch): debug writers
-    // nothing calls, compiled out: the extension writes no files
-#if 0
-    //// TRIMKIT END PATCH
     bool SaveAsObj(const char* fname,
                    uint32_t tcount,
                    uint32_t* indices)
@@ -3884,9 +3872,6 @@ public:
 
         return ret;
     }
-    //// TRIMKIT PATCH: fix.no-file-writers
-#endif
-    //// TRIMKIT END PATCH
 
 private:
     bool m_snapToGrid : 1;
@@ -5942,11 +5927,6 @@ public:
     // It splits the voxels by a plane
     void PerformPlaneSplit();
 
-    //// TRIMKIT PATCH: fix.no-file-writers
-    // trimkit (vendor/patches/vhacd-no-file-writers.patch): debug writers
-    // nothing calls, compiled out: the extension writes no files
-#if 0
-    //// TRIMKIT END PATCH
     // Used only for debugging. Saves the voxelized mesh to disk
     // Optionally saves the original source mesh as well for comparison
     void SaveVoxelMesh(const SimpleMesh& inputMesh,
@@ -5963,9 +5943,6 @@ private:
                   const std::vector<VHACD::Vertex>& vertices,
                   const std::vector<VHACD::Triangle>& indices,
                   uint32_t baseIndex);
-    //// TRIMKIT PATCH: fix.no-file-writers
-#endif
-    //// TRIMKIT END PATCH
 public:
 
     SplitAxis               m_axis{ SplitAxis::X_AXIS_NEGATIVE };
@@ -5997,15 +5974,15 @@ public:
     std::vector<VHACD::Vertex>                  m_vertices;
     std::vector<VHACD::Triangle>                m_indices;
     //// TRIMKIT PATCH: fix.atomic-hull-counter
-    // trimkit (vendor/patches/vhacd-atomic-hull-counter.patch): atomic, as concurrent
-    // decompositions all increment it (a data race under TSan); its value is never read
-    static std::atomic<uint32_t>                m_voxelHullCount;
+    static std::atomic<uint32_t>                m_voxelHullCount; // every decomposition increments it
+    //// TRIMKIT END PATCH
     IVHACD::Parameters                          m_params;
     VHACDCallbacks*                             m_callbacks{ nullptr };
 };
 
+//// TRIMKIT PATCH: fix.atomic-hull-counter
 std::atomic<uint32_t> VoxelHull::m_voxelHullCount{0};
-    //// TRIMKIT END PATCH
+//// TRIMKIT END PATCH
 
 VoxelHull::VoxelHull(const VoxelHull& parent,
                      SplitAxis axis,
@@ -6657,11 +6634,6 @@ void VoxelHull::PerformPlaneSplit()
     }
 }
 
-//// TRIMKIT PATCH: fix.no-file-writers
-// trimkit (vendor/patches/vhacd-no-file-writers.patch): debug writers
-// nothing calls, compiled out: the extension writes no files
-#if 0
-//// TRIMKIT END PATCH
 void VoxelHull::SaveVoxelMesh(const SimpleMesh &inputMesh,
                               bool saveVoxelMesh,
                               bool saveSourceMesh)
@@ -6762,9 +6734,6 @@ void VoxelHull::WriteOBJ(FILE* fph,
                 t.mI2 + baseIndex);
     }
 }
-//// TRIMKIT PATCH: fix.no-file-writers
-#endif
-//// TRIMKIT END PATCH
 
 class VHACDImpl;
 
@@ -7163,8 +7132,12 @@ bool VHACDImpl::Compute(const std::vector<VHACD::Vertex>& points,
     m_canceled = false;
 
     Clean(); // release any previous results
-    //// TRIMKIT PATCH: perf.parallel-for
-    //// TRIMKIT END PATCH
+#if !VHACD_DISABLE_THREADING
+    if ( m_params.m_asyncACD )
+    {
+        m_threadPool = std::unique_ptr<ThreadPool>(new ThreadPool(8));
+    }
+#endif
     CopyInputMesh(points,
                   triangles);
     if ( !m_canceled )
@@ -7361,31 +7334,27 @@ void VHACDImpl::ReleaseConvexHull(ConvexHull* ch)
 }
 
 //// TRIMKIT PATCH: perf.parallel-for
-// trimkit (vendor/patches/vhacd-parallel-for.patch): body(i) for every i in [0, count), through the caller's
-// m_parallelFor when it gave one (an exception a body throws there comes back out of it, so the fan-out
-// unwinds like a loop), else here in order
+// the caller's fan-out (src/vhacd.cpp): body over [0, count), each item once, on the extension's one pool
+void TrimkitParallelFor(size_t count, void (*body)(void* context, size_t begin, size_t end), void* context);
 template <typename Body>
-void RunParallel(const IVHACD::Parameters& params, size_t count, const Body& body)
+void RunParallel(size_t count, const Body& body)
 {
-    if ( params.m_parallelFor && count > 1 )
+    TrimkitParallelFor(count, [](void* context, size_t begin, size_t end)
     {
-        params.m_parallelFor(params.m_parallelForContext, count, [](void* context, size_t begin, size_t end)
-        {
-            const Body& each = *static_cast<const Body*>(context);
-            for (size_t i = begin; i < end; i++)
-            {
-                each(i);
-            }
-        }, const_cast<Body*>(&body));
-    }
-    else
-    {
-        for (size_t i = 0; i < count; i++)
-        {
-            body(i);
-        }
-    }
+        for (size_t i = begin; i < end; i++)
+            (*static_cast<const Body*>(context))(i);
+    }, const_cast<Body*>(&body));
+}
+
 //// TRIMKIT END PATCH
+void jobCallback(std::unique_ptr<VoxelHull>& userPtr)
+{
+    userPtr->PerformPlaneSplit();
+}
+
+void computeMergeCostTask(CostTask& ptr)
+{
+    ptr.m_this->PerformMergeCostTask(ptr);
 }
 
 void VHACDImpl::PerformConvexDecomposition()
@@ -7412,21 +7381,41 @@ void VHACDImpl::PerformConvexDecomposition()
             }
             // First we make a copy of the hulls we are processing
             std::vector<std::unique_ptr<VoxelHull>> oldList = std::move(m_pendingHulls);
+            // For each hull we want to split, we either
+            // immediately perform the plane split or we post it as
+            // a job to be performed in a background thread
             //// TRIMKIT PATCH: perf.parallel-for
-            // Every hull we want to split, split at once through the caller's fan-out
             std::vector<VoxelHull*> splitting;
-            splitting.reserve(oldList.size());
+            //// TRIMKIT END PATCH
+            uint32_t futureCount = 0;
             for (auto& i : oldList)
             {
-                if ( !(i->IsComplete() || count > MaxConvexHullFragments) )
+                if ( i->IsComplete() || count > MaxConvexHullFragments )
                 {
-                    splitting.push_back(i.get());
+                }
+                else
+                {
+#if !VHACD_DISABLE_THREADING
+                    if ( m_threadPool )
+                    {
+                        futures[futureCount] = m_threadPool->enqueue([&i]
+                        {
+                            jobCallback(i);
+                        });
+                        futureCount++;
+                    }
+                    else
+#endif
+                    {
+                        //// TRIMKIT PATCH: perf.parallel-for
+                        splitting.push_back(i.get());
+                        //// TRIMKIT END PATCH
+                    }
                 }
             }
-            RunParallel(m_params, splitting.size(), [&splitting](size_t i)
-            {
-                splitting[i]->PerformPlaneSplit();
-            });
+            // Wait for any outstanding jobs to complete in the background threads
+            //// TRIMKIT PATCH: perf.parallel-for
+            RunParallel(splitting.size(), [&splitting](size_t i) { splitting[i]->PerformPlaneSplit(); });
             //// TRIMKIT END PATCH
             // Now, we rebuild the pending convex hulls list by
             // adding the two children to the output list if
@@ -7533,21 +7522,45 @@ void VHACDImpl::PerformConvexDecomposition()
                     else
                     {
                         tasks.push_back(std::move(ct));
-                    //// TRIMKIT PATCH: perf.parallel-for
+                        CostTask* task = &tasks.back();
+#if !VHACD_DISABLE_THREADING
+                        if ( m_threadPool )
+                        {
+                            task->m_future = m_threadPool->enqueue([task]
+                            {
+                                computeMergeCostTask(*task);
+                            });
+                        }
+#endif
                     }
                 }
             }
 
             if ( !m_canceled )
             {
-                RunParallel(m_params, tasks.size(), [&tasks](size_t i)
+#if !VHACD_DISABLE_THREADING
+                if ( m_threadPool )
                 {
-                    tasks[i].m_this->PerformMergeCostTask(tasks[i]);
-                });
-                for (CostTask& task : tasks)
+                    for (CostTask& task : tasks)
+                    {
+                        task.m_future.get();
+                    }
+
+                    for (CostTask& task : tasks)
+                    {
+                        AddCostToPriorityQueue(task);
+                    }
+                }
+                else
+#endif
                 {
-                    AddCostToPriorityQueue(task);
+                    //// TRIMKIT PATCH: perf.parallel-for
+                    RunParallel(tasks.size(), [this, &tasks](size_t i) { PerformMergeCostTask(tasks[i]); });
+                    for (CostTask& task : tasks)
+                    {
+                        AddCostToPriorityQueue(task);
                     //// TRIMKIT END PATCH
+                    }
                 }
                 ProgressUpdate(Stages::COMPUTING_COST_MATRIX,
                                100,
@@ -7635,12 +7648,31 @@ void VHACDImpl::PerformConvexDecomposition()
                             }
                         }
                         m_hulls[combinedHull->m_meshId] = combinedHull;
-                        //// TRIMKIT PATCH: perf.parallel-for
-                        RunParallel(m_params, tasks.size(), [&tasks](size_t i)
+                        // See how many merge cost tasks were posted
+                        // If there are 8 or more and we are running asynchronously, then do them that way.
+#if !VHACD_DISABLE_THREADING
+                        if ( m_threadPool && tasks.size() >= 2)
                         {
-                            tasks[i].m_this->PerformMergeCostTask(tasks[i]);
-                        });
-                        //// TRIMKIT END PATCH
+                            for (CostTask& task : tasks)
+                            {
+                                task.m_future = m_threadPool->enqueue([&task]
+                                {
+                                    computeMergeCostTask(task);
+                                });
+                            }
+
+                            for (CostTask& task : tasks)
+                            {
+                                task.m_future.get();
+                            }
+                        }
+                        else
+#endif
+                        {
+                            //// TRIMKIT PATCH: perf.parallel-for
+                            RunParallel(tasks.size(), [this, &tasks](size_t i) { PerformMergeCostTask(tasks[i]); });
+                            //// TRIMKIT END PATCH
+                        }
 
                         for (CostTask& task : tasks)
                         {
