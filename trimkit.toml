@@ -248,9 +248,9 @@ include = ["vendor/vulkan_headers/include"]
 
 [upstream.meshoptimizer]
 repo = "zeux/meshoptimizer"
-ref = "v1.3"
-commit = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"
-tree_sha256 = "a39d0ffe790518c64e0179af6e97974fd5e9de2e42c085d5f380c1943678f16e"
+ref = "master"
+commit = "2111560a8f647c51d0707b5e677019753e6ea080"
+tree_sha256 = "26c25af151efb11e2be7186fdd541bb1d53b84e008fc640fa1ff021bec4893cd"
 spdx = "MIT"
 # the simplifier, and the vertex and index codecs and filters of glTF's
 # EXT_meshopt_compression: they need nothing else from the library
@@ -264,8 +264,7 @@ sources = [
 include = ["vendor/meshoptimizer/src"]
 
 [upstream.meshoptimizer.patches]
-"meshoptimizer-clang-windows-neon.patch" = "bbeef96dcc7a010bd697977eb96dc3559bdf7c665382009d18e2f349426acd98"
-"meshoptimizer-index-delta-magnitude.patch" = "d92bbb2ea6dba90ff2cb72ff29b6493f7f92e20b90c91e08cb68f3ad6da190e3"
+"meshoptimizer-index-delta-magnitude.patch" = "c82c2e83c33793965ccb4014ef41f1012bbd07f2303ead1c0c04fbfdcd664098"
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,
 # tables, traps and the call stack's depth. The guest's C
