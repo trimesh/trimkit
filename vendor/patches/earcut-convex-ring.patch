@@ -20,8 +20,8 @@ pinned core), best of 7, pristine 177bd66 vs this patch alone:
   rings with holes                unchanged: a ring with holes is never convex
 Correctness: identical triangles to pristine on 2,150 random and 34 degenerate
 polygons (differential run, 2026-11-01).
-Covered by: tests/test_earcut.py::test_degenerate_rings (a 100,000-gon under a
-time bound), fuzz/earcut.cpp.
+Covered by: tests/test_triangulate.py::test_degenerate_rings (a 100,000-gon under a
+time bound), fuzz/triangulate.cpp.
 
 --- a/include/mapbox/earcut.hpp
 +++ b/include/mapbox/earcut.hpp
@@ -35,20 +35,18 @@ time bound), fuzz/earcut.cpp.
      Node* cureLocalIntersections(Node* start);
      void splitEarcut(Node* start);
      template <typename Polygon>
-@@ -380,6 +383,12 @@
+@@ -380,6 +383,10 @@
      Node* prev;
      Node* next;
      bool cured = false;
 +    //// TRIMKIT PATCH: perf.convex-ring
-+    // trimkit (vendor/patches/earcut-convex-ring.patch, a port of earcut.js PR #212):
-+    // a strictly convex ring has no vertex that could block an ear, so skip the point checks until a candidate fails;
-+    // without this, a big convex ring is cut as one fan of long triangles and each hashed check scans O(n) points
++    // earcut.js PR #212: a strictly convex ring has no vertex that could block an ear, so skip the point checks
 +    bool convex = hashing ? isConvex(ear) : false;
 +    //// TRIMKIT END PATCH
  
      // iterate through ears, slicing them one by one
      while (ear->prev != ear->next) {
-@@ -387,7 +396,9 @@
+@@ -387,7 +394,9 @@
          next = ear->next;
  
          // reflex check is hoisted here to avoid constructing the Triangle for reflex corners
@@ -59,7 +57,7 @@ time bound), fuzz/earcut.cpp.
              // cut off the triangle
              indices.emplace_back(prev->i);
              indices.emplace_back(ear->i);
-@@ -401,6 +412,9 @@
+@@ -401,6 +410,9 @@
              continue;
          }
  
@@ -69,7 +67,7 @@ time bound), fuzz/earcut.cpp.
          ear = next;
  
          // if we looped through the whole remaining polygon and can't find any more ears
-@@ -429,6 +443,19 @@
+@@ -429,6 +441,19 @@
      }
  }
  

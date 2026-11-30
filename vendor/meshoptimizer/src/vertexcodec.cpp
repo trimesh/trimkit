@@ -89,8 +89,7 @@
 
 #ifdef SIMD_NEON
 //// TRIMKIT PATCH: fix.clang-windows-neon
-// clang targeting MSVC defines _MSC_VER too, but not the neon_* builtins
-// MSVC's arm64_neon.h maps to: it takes arm_neon.h, as on every other system
+// upstream's 8547fc321: clang-cl takes arm_neon.h
 #if defined(_MSC_VER) && defined(_M_ARM64) && !defined(__clang__)
 //// TRIMKIT END PATCH
 #include <arm64_neon.h>

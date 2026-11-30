@@ -1,6 +1,7 @@
 kind: fix
 
-upstream: not yet reported to meshoptimizer.
+upstream: fixed on master as 8547fc321 (#1111, 2026-11-21), after v1.3:
+drop this when the pin moves to the next release.
 
 vertexcodec.cpp and vertexfilter.cpp pick MSVC's <arm64_neon.h> whenever
 _MSC_VER and _M_ARM64 are defined. clang targeting MSVC defines both, but
@@ -15,14 +16,13 @@ compiles meshoptimizer's codecs natively for Windows on ARM.
 
 --- a/src/vertexcodec.cpp
 +++ b/src/vertexcodec.cpp
-@@ -88,7 +88,11 @@
+@@ -88,7 +88,10 @@
  #endif
  
  #ifdef SIMD_NEON
 -#if defined(_MSC_VER) && defined(_M_ARM64)
 +//// TRIMKIT PATCH: fix.clang-windows-neon
-+// clang targeting MSVC defines _MSC_VER too, but not the neon_* builtins
-+// MSVC's arm64_neon.h maps to: it takes arm_neon.h, as on every other system
++// upstream's 8547fc321: clang-cl takes arm_neon.h
 +#if defined(_MSC_VER) && defined(_M_ARM64) && !defined(__clang__)
 +//// TRIMKIT END PATCH
  #include <arm64_neon.h>
@@ -30,14 +30,13 @@ compiles meshoptimizer's codecs natively for Windows on ARM.
  #include <arm_neon.h>
 --- a/src/vertexfilter.cpp
 +++ b/src/vertexfilter.cpp
-@@ -47,7 +47,11 @@
+@@ -47,7 +47,10 @@
  #endif
  
  #ifdef SIMD_NEON
 -#if defined(_MSC_VER) && defined(_M_ARM64)
 +//// TRIMKIT PATCH: fix.clang-windows-neon
-+// clang targeting MSVC defines _MSC_VER too, but not the neon_* builtins
-+// MSVC's arm64_neon.h maps to: it takes arm_neon.h, as on every other system
++// upstream's 8547fc321: clang-cl takes arm_neon.h
 +#if defined(_MSC_VER) && defined(_M_ARM64) && !defined(__clang__)
 +//// TRIMKIT END PATCH
  #include <arm64_neon.h>

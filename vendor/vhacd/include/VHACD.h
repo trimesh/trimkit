@@ -5109,8 +5109,7 @@ void Volume::Voxelize(const std::vector<VHACD::Vertex>& points,
 
     VHACD::Vect3 d = m_bounds.GetSize();
     //// TRIMKIT PATCH: fix.empty-volume
-    // trimkit (vendor/patches/vhacd-empty-volume.patch): nothing left after welding
-    // dropped every collapsed triangle is an empty volume, not 0 / 0 cast to size_t
+    // nothing left after welding is an empty volume, not 0 / 0 cast to size_t
     if (!(d.MaxCoeff() > 0.0))
     {
         return;

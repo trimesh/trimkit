@@ -113,14 +113,14 @@ sha256 = "de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1"
 repo = "mapbox/earcut.hpp"
 ref = "master"
 commit = "2fbafada15dbe5350c606426e17111b91a964e55"
-tree_sha256 = "4150a53bdfb8038970ca131eab9d3121c67d31e70182767f45280bb505e9228b"
+tree_sha256 = "bfba2c01df1401a0577ba3e723df24a627e04ab4eb6d37c4df18f2efcdc37ea6"
 spdx = "ISC"
 keep = ["LICENSE"]
 include = ["vendor/earcut/include/mapbox"]
 
 [upstream.earcut.patches]
-"earcut-convex-ring.patch" = "9b58d68009f53f58ea750819d82d4f3fe1745b9d98bc890f96e1851c88821e6f"
-"earcut-hole-bridge-blocks.patch" = "1b3551484374905f2659a23b51498c66715307742235ffa1560a947b11fd64a4"
+"earcut-convex-ring.patch" = "46e56c5dec4e969ec7702ab22f649e3d457bb3545712d8d049897d22f2b68b8d"
+"earcut-hole-bridge-blocks.patch" = "449bffad5cdff9d626fc59e5ab7f8c07cce8f785ef21951520edfe1a92f5a358"
 
 # constrained Delaunay triangulation, header only. MPL-2.0, which binds only its
 # own files: unmodified, shipped as source in the sdist. Its bundled predicates.h
@@ -140,7 +140,7 @@ include = ["vendor/cdt/CDT/include"]
 repo = "kmammou/v-hacd"
 ref = "master"
 commit = "f900e42361491f525262d4825e758845e4969897"
-tree_sha256 = "b1a74ef95257539f7541b6928e17d755bf343d04adfe3ee038fa7ece377bf90f"
+tree_sha256 = "f74ca3d785abdef5f295b22f25f48f2631fa67d5e735bffeb1e568777631fba7"
 spdx = "BSD-3-Clause"
 keep = ["LICENSE"]
 include = ["vendor/vhacd/include"]
@@ -150,14 +150,14 @@ VHACD_DISABLE_THREADING = "its fan-outs run on the extension's one pool through 
 
 [upstream.vhacd.patches]
 "vhacd-atomic-hull-counter.patch" = "9dcc1d8899c767ae2798a2f752f2d756f6d02754e3da6b33f588809f71cf68df"
-"vhacd-empty-volume.patch" = "a08755c85bf4cf930d9a18744667ff8a71a16980b1a21fb97479eb898400c18b"
-"vhacd-parallel-for.patch" = "000c111516becaad80d6f29c4122566231ef3e720ff239a90ad259fb7455f3db"
+"vhacd-empty-volume.patch" = "b013b659a5f3afb3fd9d8f1457a412e3f1a249025f77848c57d8aa6bb3fce1b2"
+"vhacd-parallel-for.patch" = "2e184962dde0deb4758b7f6f5b8423dfba92663550ca7e2b180021e92c1eff5f"
 
 [upstream.xatlas]
 repo = "jpcy/xatlas"
 ref = "master"
 commit = "f700c7790aaa030e794b52ba7791a05c085faf0c"
-tree_sha256 = "d92732a2e190b6cb77c0ec8ebf39cc7d0b63a2e432b76b4a9de351b33d420b42"
+tree_sha256 = "e05214671274f2b764d2016aa5d8c7272609816ceffb351cbe96139b77fcdddc"
 spdx = "MIT"
 # upstream ships no LICENSE file: the MIT text is the leading comment of the source
 license_from = "source/xatlas/xatlas.cpp"
@@ -167,7 +167,7 @@ defines = { "XA_MULTITHREADED=0" = "no threads of its own: its task groups run o
 no_sanitize = { function = "OpenNL calls destructors through a mismatched function pointer type (nlDeleteMatrix): undefined, benign on every ABI" }
 
 [upstream.xatlas.patches]
-"xatlas-one-pool.patch" = "95a682902c0d2edad3c710a78656fc610ab67145438548a7946283a9a63052d8"
+"xatlas-one-pool.patch" = "0e7e7f6b868cca89380adf784590ec82c51b722c4dc87fdf1ea5810b9901e52c"
 
 [upstream.fast_float]
 repo = "fastfloat/fast_float"
@@ -249,7 +249,7 @@ include = ["vendor/vulkan_headers/include"]
 repo = "zeux/meshoptimizer"
 ref = "v1.3"
 commit = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"
-tree_sha256 = "012242ec1525f101e931dc20a9348e1540897034f94793f8dbd16053bbf86b2c"
+tree_sha256 = "a39d0ffe790518c64e0179af6e97974fd5e9de2e42c085d5f380c1943678f16e"
 spdx = "MIT"
 # the simplifier, and the vertex and index codecs and filters of glTF's
 # EXT_meshopt_compression: they need nothing else from the library
@@ -263,7 +263,7 @@ sources = [
 include = ["vendor/meshoptimizer/src"]
 
 [upstream.meshoptimizer.patches]
-"meshoptimizer-clang-windows-neon.patch" = "578d9de458e40f7c8560444ac27ae81e41002788e13c94a3cc83eddd616277fc"
+"meshoptimizer-clang-windows-neon.patch" = "bbeef96dcc7a010bd697977eb96dc3559bdf7c665382009d18e2f349426acd98"
 "meshoptimizer-index-delta-magnitude.patch" = "d92bbb2ea6dba90ff2cb72ff29b6493f7f92e20b90c91e08cb68f3ad6da190e3"
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,

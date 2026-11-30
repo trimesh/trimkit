@@ -8,7 +8,7 @@ meshes, each mesh's chart groups, and each group's charts, nested. The build
 defines XA_MULTITHREADED=0, so none of that is compiled, and this changes the
 serial scheduler left in its place so `wait` hands a group's tasks to
 `TrimkitRunTasks` (xatlas.h), which src/xatlas.cpp points at the pool
-(src/parallel.hpp through common.hpp's `run_ranges`). xatlas keeps scratch per
+(src/parallel.hpp through src/trimkit.hpp's `run_ranges`). xatlas keeps scratch per
 thread (`ThreadLocal`, indexed by `currentThreadIndex`), so each thread
 running tasks has the pool's index for it, below `TrimkitThreadSlots()` (the
 CPUs the machine has online), which `ThreadLocal` is sized by: no two threads
@@ -181,16 +181,12 @@ under AddressSanitizer.
  			m_array[i].~T();
 --- a/source/xatlas/xatlas.h
 +++ b/source/xatlas/xatlas.h
-@@ -264,6 +264,16 @@
+@@ -264,6 +264,12 @@
  const char *StringForEnum(AddMeshError error);
  const char *StringForEnum(ProgressCategory category);
  
 +//// TRIMKIT PATCH: perf.one-pool
-+// trimkit (vendor/patches/xatlas-one-pool.patch): how xatlas, built without threads of its own
-+// (XA_MULTITHREADED 0), runs its task groups, defined by whatever links it (src/xatlas.cpp,
-+// fuzz/xatlas.cpp): every task in [0, count) by run(context, begin, end), on any threads, returning once
-+// all have run (or rethrowing an exception one threw), each thread running tasks with its own index below
-+// TrimkitThreadSlots()
++// how xatlas, built with XA_MULTITHREADED 0, runs its task groups: defined by what links it (src/xatlas.cpp)
 +uint32_t TrimkitThreadSlots();
 +uint32_t TrimkitThreadIndex();
 +void TrimkitRunTasks(uint32_t count, void (*run)(void *context, uint32_t begin, uint32_t end), void *context);
