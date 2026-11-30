@@ -94,7 +94,9 @@ std::vector<trimkit::ConvexHullMesh> trimkit::decompose_mesh(const double* verti
     parameters.m_callback = &progress;
     // false only once Progress cancelled it, with no hulls: a Ctrl-C after its
     // last progress report leaves it whole, and Python raises it on return
-    if (!vhacd->Compute(vertices, static_cast<std::uint32_t>(vertex_count), triangles.data(),
+    std::vector<double> checked;
+    trimkit::append_checked(vertices, 3 * vertex_count, &checked);
+    if (!vhacd->Compute(checked.data(), static_cast<std::uint32_t>(vertex_count), triangles.data(),
                         static_cast<std::uint32_t>(triangles.size() / 3), parameters)) {
         throw Stopped{};
     }

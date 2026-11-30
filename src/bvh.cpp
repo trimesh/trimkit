@@ -265,13 +265,14 @@ struct Hit {
 class RayMesh {
 public:
     explicit RayMesh(trimkit::RayMeshInput& mesh) : faces_(std::move(mesh.faces)) {
-        const double* v = mesh.vertices;
+        std::vector<double> v;
+        trimkit::append_checked(mesh.vertices, 3 * mesh.vertex_count, &v);
         vertices_.resize(mesh.vertex_count);
         for (std::size_t i = 0; i < mesh.vertex_count; i++) {
             vertices_[i] = Vec(v[3 * i], v[(3 * i) + 1], v[(3 * i) + 2]);
         }
         // the largest coordinate's magnitude
-        const trimkit::PointBounds bounds = trimkit::bounds_of(v, mesh.vertex_count);
+        const trimkit::PointBounds bounds = trimkit::bounds_of(v.data(), mesh.vertex_count);
         double extent = 0.0;
         for (std::size_t axis = 0; axis < 3 && !vertices_.empty(); axis++) {
             extent = std::max({extent, std::abs(bounds.lowest[axis]), std::abs(bounds.highest[axis])});

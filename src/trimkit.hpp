@@ -96,6 +96,20 @@ std::size_t count_beyond(const T* values, std::size_t count, double limit, T* co
     return beyond;
 }
 
+// `count` values of an input array `read` checked (numpy.hpp), appended to
+// `out` and checked again as they are copied: another thread may write the
+// caller's array once the GIL is released, and a library reading a value past
+// the bound (a NaN cast to an index) is undefined behaviour, so a library
+// reads only this copy
+inline void append_checked(const double* values, std::size_t count, std::vector<double>* out) {
+    const std::size_t at = out->size();
+    out->resize(at + count);
+    if (count_beyond(values, count, COORDINATE_LIMIT, out->data() + at) != 0) {
+        refuse(std::string("an input array was written during the call: it must stay finite and within ") +
+               COORDINATE_LIMIT_TEXT);
+    }
+}
+
 // An output element left unwritten when allocated: for an output whose every
 // element the binding writes, often from many threads, so it isn't filled
 // once first. `to_numpy<T>` hands a vector of these to numpy as T, and
@@ -191,6 +205,11 @@ inline std::vector<float> float32_positions(const double* values, std::size_t co
     *scale = half_extent > 0.0 ? std::ldexp(1.0, -exponent) : 1.0;
     for (std::size_t i = 0; i < 3 * count; i++) {
         positions[i] = static_cast<float>((values[i] - center[i % 3]) * *scale);
+    }
+    // every position within [-1, 1] if `values` held still: a value another
+    // thread wrote between the two reads may not be, and is refused
+    if (count_beyond(positions.data(), positions.size(), 1.0, static_cast<float*>(nullptr)) != 0) {
+        refuse("an input array was written during the call");
     }
     return positions;
 }

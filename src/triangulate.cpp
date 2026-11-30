@@ -4,9 +4,9 @@
 // Both engines go through one front end: the rings stacked into the
 // vertices returned beside the faces, and exactly equal vertices (shapely's
 // repeated closing vertex, a hole touching the shell) found once, so
-// whichever engine ran, faces index the first of them. earcut reads the
-// rings in place through the view types below. CDT takes the distinct
-// vertices, by row, and every ring's edges as constraints.
+// whichever engine ran, faces index the first of them. Both read only that
+// copy, checked as it is made: earcut through the view types below, CDT as
+// the distinct vertices, by row, and every ring's edges as constraints.
 
 #include "trimkit.hpp"
 
@@ -84,16 +84,11 @@ void trimkit::triangulate_polygon(const std::vector<PolygonRing>& rings, Triangu
     vertices.clear();
     faces.clear();
     // the first ring is the shell and the rest are holes, indexed as stacked
-    Polygon polygon;
-    polygon.rings.reserve(rings.size());
+    vertices.reserve(2 * count);
     for (const PolygonRing& ring : rings) {
-        polygon.rings.push_back({ring.xy, ring.count});
+        append_checked(ring.xy, 2 * ring.count, &vertices);
     }
     const std::size_t holes = rings.empty() ? 0 : rings.size() - 1;
-    vertices.reserve(2 * count);
-    for (const Ring& ring : polygon.rings) {
-        vertices.insert(vertices.end(), ring.xy, ring.xy + (2 * ring.count));
-    }
     // first[row]: the first row exactly equal to `row`, found through a
     // flat table of rows (row + 1, 0 when empty) at most half full,
     // probed from a hash of the coordinates' bits (-0 as 0, which it
@@ -164,7 +159,7 @@ void trimkit::triangulate_polygon(const std::vector<PolygonRing>& rings, Triangu
             std::vector<CDT::Edge> edges;
             edges.reserve(count);
             std::size_t begin = 0;
-            for (const Ring& ring : polygon.rings) {
+            for (const PolygonRing& ring : rings) {
                 for (std::size_t i = 0; i < ring.count; i++) {
                     edges.emplace_back(vertex[begin + i], vertex[begin + ((i + 1) % ring.count)]);
                 }
@@ -204,6 +199,13 @@ void trimkit::triangulate_polygon(const std::vector<PolygonRing>& rings, Triangu
         // a polygon with n vertices and h holes has n + 2h - 2 triangles:
         // reserve a bound on that, earcut's reset keeps the capacity, and the
         // result moves to numpy, so the output is one allocation filled once
+        Polygon polygon;
+        polygon.rings.reserve(rings.size());
+        const double* at = vertices.data();
+        for (const PolygonRing& ring : rings) {
+            polygon.rings.push_back({at, ring.count});
+            at += 2 * ring.count;
+        }
         mapbox::detail::Earcut<std::uint64_t> earcut;
         earcut.indices.reserve(3 * (count + (2 * holes)));
         earcut(polygon);
