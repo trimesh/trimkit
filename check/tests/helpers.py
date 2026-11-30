@@ -376,6 +376,45 @@ def ray_scene(meshes, matrices=None, index=None):
     return scene
 
 
+def in_plane_ray():
+    """
+    A mesh and a ray from one of its vertices along an edge, in that edge's
+    triangle's plane, as check/fuzz/atheris_bindings.py found them: (vertices,
+    faces, origin, direction).
+    """
+    vertices = np.array(
+        [
+            [48, 105, 22],
+            [48, 133, 133],
+            [133, 133, 149],
+            [133, 133, 40],
+            [133, 133, 133],
+            [116, 49, 79],
+            [79, 79, 79],
+            [79, 79, 0],
+            [0, 0, 0],
+            [0, 79, 79],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [8, 8, 5],
+            [2, 6, 6],
+            [4, 2, 6],
+            [2, 5, 0],
+            [4, 5, 5],
+            [5, 5, 4],
+            [8, 8, 9],
+            [5, 5, 5],
+            [5, 5, 5],
+            [5, 4, 5],
+        ],
+        dtype=np.int64,
+    )
+    return vertices, faces, np.array([79.0, 79.0, 79.0]), np.full(3, 960051513.0)
+
+
 def ball_runs(radius: int) -> np.ndarray:
     """
     The voxels within `radius` of the origin as (n, 4) runs along +Z.

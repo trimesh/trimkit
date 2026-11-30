@@ -2247,10 +2247,26 @@ CODE_MUTANTS = {
         ("test",),
         (
             ("    std::int64_t last_instance = -1;\n", ""),
-            ("if (instance == last_instance && face == last_face) {", "if (face == last_face) {"),
+            (
+                "if ((instance == last_instance && face == last_face) || (count > 0 && t <= last_t)) {",
+                "if (face == last_face || (count > 0 && t <= last_t)) {",
+            ),
             ("        last_instance = instance;\n", ""),
         ),
         "src/bvh.cpp",
+    ),
+    # a crossing no farther than the last one taken for a new one: a ray in a triangle's plane
+    # steps back to its start, and crosses the same two triangles for ever
+    "crossing_behind_taken": PlantedBug(
+        ("test",),
+        (
+            (
+                "if ((instance == last_instance && face == last_face) || (count > 0 && t <= last_t)) {",
+                "if (instance == last_instance && face == last_face) {",
+            ),
+        ),
+        "src/bvh.cpp",
+        test_verdict="in_a_triangles_plane",
     ),
     # a transform's determinant never looked at: a singular one is placed, with its adjugate as inverse
     "place_skips_determinant": PlantedBug(

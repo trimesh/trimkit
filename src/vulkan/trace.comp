@@ -820,14 +820,6 @@ void main() {
         // the winner's exact distance from the moved origin
         resolve_best(top, ray, best);
         const uint instance = top ? best.instance : 0u;
-        if (instance == last_instance && best.face == last_face) {
-            step *= 2.0LF;
-            if (step > scene) {
-                break;
-            }
-            along = last_t + step;
-            continue;
-        }
         precise double t = best.t;
         if (along != 0.0LF) {
             // from the ray's own origin, in the mesh's frame as the top level carries
@@ -842,6 +834,17 @@ void main() {
             } else {
                 t = along + best.t;
             }
+        }
+        // the last crossing again: its triangle found again from the rounding, or one
+        // no farther (a ray in a triangle's plane touches it along a segment), so the
+        // origin never moves back, as the CPU steps
+        if ((instance == last_instance && best.face == last_face) || (emitted > 0u && t <= last_t)) {
+            step *= 2.0LF;
+            if (step > scene) {
+                break;
+            }
+            along = last_t + step;
+            continue;
         }
         // the crossing goes wherever the log has room next, with its ray and its place
         // along the ray; the distance in the scene's units: t * scale, as the CPU multiplies

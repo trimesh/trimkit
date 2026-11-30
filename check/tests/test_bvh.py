@@ -13,6 +13,7 @@ from helpers import (
     first_hits,
     flatten,
     heap_in_use,
+    in_plane_ray,
     nearest_rows,
     overlapping,
     ray_scene,
@@ -877,6 +878,17 @@ def test_hit_counts_tell_inside_from_outside():
     rays, _, _, distances = scene.intersect(np.tile(origin, (len(targets), 1)), targets - origin)
     assert np.array_equal(np.bincount(rays, minlength=len(targets)), np.ones(len(targets), dtype=np.int64))
     assert (parameters(distances, (targets - origin)[rays]) <= 1 + 1e-9).all()
+
+
+def test_a_ray_in_a_triangles_plane_ends():
+    # a ray in a triangle's plane touches it along a segment, at 0 from the
+    # ray's origin, behind the last crossing: stepping past that moved the
+    # origin back, to cross the same two triangles forever
+    vertices, faces, origin, direction = in_plane_ray()
+    # capped past its 10 faces, which caps nothing that ends: nearest first,
+    # each crossing once
+    _, _, crossed, distances = scene_of(vertices, faces).intersect(origin, direction, maximum_hits=16)
+    assert len(crossed) == len(set(crossed.tolist())) and (np.diff(distances) > 0).all()
 
 
 def test_maximum_hits_caps_each_ray():
