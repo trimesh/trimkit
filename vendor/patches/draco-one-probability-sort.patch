@@ -10,7 +10,7 @@ rans_sym, which no length changes, so it moves outside the template as
 RAnsProbabilityLess, and the class names it as before. The sort runs once per
 probability table, never per symbol.
 
-In draco's WebAssembly guest (src/guest.cpp), whose C wasm2c writes at about
+In draco's WebAssembly guest (src/sandbox/guest.cpp), whose C wasm2c writes at about
 17 bytes per byte of WebAssembly, those copies were 1.4 MB of the C. Measured
 2026-11-29 on the x86_64 dev build: the guest went from 530 KB to 459 KB of
 WebAssembly and from 9.0 MB to 7.8 MB of C. test_draco and test_golden cover

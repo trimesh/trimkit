@@ -704,6 +704,8 @@ def families(annotation: ast.expr | str) -> dict[str, Callable]:
             found.update(SCALAR_FAMILIES[text])
         elif text == "Mesh":
             found.update(_mesh_families())
+        elif text in ("bytes", "memoryview") and accepted:
+            pass  # a byte buffer: its (n,) uint8 array's family yields these (_buffers)
         elif isinstance(named, type) and issubclass(named, enum.Enum):
             found.update(_enum_families(named))
         elif isinstance(member, ast.Subscript) and ast.unparse(member.value) == "Sequence":
@@ -1295,6 +1297,8 @@ def _check_refusal(name: str, refused: BaseException, variant: Variant | None) -
     if isinstance(refused, KeyboardInterrupt):
         raise refused
     big_endian = isinstance(refused, NotImplementedError) and name.startswith(LITTLE_ENDIAN_ONLY)
+    # not RuntimeError, which draco_decode documents: a trap in the sandbox's
+    # guest is a draco bug to find and patch, as a native crash would be
     contract = (ValueError, TypeError, MemoryError)
     if not isinstance(refused, contract) and not (big_endian and not LITTLE_ENDIAN):
         raise AssertionError(f"{name} raised outside the error contract") from refused

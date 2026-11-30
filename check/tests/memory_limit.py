@@ -19,10 +19,10 @@ def decode(buffer):
     return trimkit.exchange.draco_decode([buffer])[0]
 
 
-def refused(call, *arguments, also=()) -> bool:
+def refused(call, *arguments) -> bool:
     try:
         call(*arguments)
-    except (MemoryError, *also):
+    except MemoryError:
         return True
     return False
 
@@ -38,14 +38,13 @@ def main() -> None:
     assert refused(trimkit.exchange.svg_parse, lines), "a path past the limit parsed"
     del lines
 
-    # past the limit in one request, as 16 float32s a point. Past what the
-    # guest addresses, 4 GB, draco's own arithmetic in its 32 bits
-    # refuses the count, a ValueError touching nothing, as it does natively
-    # from 2**31 points
-    for points in (limit // 16, 1_000_000_000):
-        bomb = draco_points_bomb(points)
-        assert refused(decode, bomb, also=(ValueError,)), f"{points} points decoded in {limit} bytes"
-    assert refused(decode, draco_faces_bomb(), also=(ValueError,)), "every face a header can declare decoded"
+    # past the limit and inside the guest's 4 GB, as 16 float32s a point,
+    # so it is the door that refuses; and past the guest's 4 GB, which it
+    # refuses itself. (A count whose bytes wrap draco's 32 bits is its own
+    # ValueError, test_draco's)
+    for points in (3 * limit // 2 // 64, 1_000_000_000):
+        assert refused(decode, draco_points_bomb(points)), f"{points} points decoded in {limit} bytes"
+    assert refused(decode, draco_faces_bomb()), "every face a header can declare decoded"
     # a meshopt view of more bytes than the limit, which its layout alone declares
     mode = trimkit.exchange.MeshoptMode.ATTRIBUTES
     layouts = np.array([[limit // 4 + 1, 8, mode, trimkit.exchange.MeshoptFilter.NONE]], np.int64)

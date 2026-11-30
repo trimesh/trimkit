@@ -467,81 +467,22 @@ struct MeshoptLayout {
 };
 
 // Why a bufferView of `layout` can't be decoded or encoded, or nullptr when it
-// can, in which case count * stride bytes fit a size_t. A decoder reads only
+// can, in which case count * stride bytes fit a std::vector. A decoder reads only
 // the buffer it is handed and writes only count * stride bytes, but it checks
 // none of the layout itself: a stride over 256 would overflow its stack, so
 // the extension's rules are the one guard, and they come first
-inline const char* meshopt_layout_refusal(const MeshoptLayout& layout) noexcept {
-    if (!indexes(layout.mode, MESHOPT_MODES)) {
-        return "its mode is not a MeshoptMode";
-    }
-    if (!indexes(layout.filter, MESHOPT_FILTERS)) {
-        return "its filter is not a MeshoptFilter";
-    }
-    if (layout.count < 0) {
-        return "its count must be at least 0";
-    }
-    const auto mode = static_cast<MeshoptMode>(layout.mode);
-    const auto filter = static_cast<MeshoptFilter>(layout.filter);
-    const std::int64_t stride = layout.stride;
-    switch (mode) {
-        case MeshoptMode::ATTRIBUTES:
-            if (stride < 4 || stride > 256 || stride % 4 != 0) {
-                return "ATTRIBUTES needs a byteStride that is a multiple of 4, from 4 to 256";
-            }
-            break;
-        case MeshoptMode::TRIANGLES:
-            if (layout.count % 3 != 0) {
-                return "TRIANGLES needs a count that is a multiple of 3";
-            }
-            [[fallthrough]];
-        case MeshoptMode::INDICES:
-            if (stride != 2 && stride != 4) {
-                return "TRIANGLES and INDICES need a byteStride of 2 or 4";
-            }
-            break;
-    }
-    if (filter != MeshoptFilter::NONE && mode != MeshoptMode::ATTRIBUTES) {
-        return "only ATTRIBUTES can have a filter";
-    }
-    switch (filter) {
-        case MeshoptFilter::NONE:
-        case MeshoptFilter::EXPONENTIAL:  // any multiple of 4, as ATTRIBUTES is
-            break;
-        case MeshoptFilter::OCTAHEDRAL:
-            if (stride != 4 && stride != 8) {
-                return "OCTAHEDRAL needs a byteStride of 4 or 8";
-            }
-            break;
-        case MeshoptFilter::QUATERNION:
-            if (stride != 8) {
-                return "QUATERNION needs a byteStride of 8";
-            }
-            break;
-        case MeshoptFilter::COLOR:
-            if (stride != 4 && stride != 8) {
-                return "COLOR needs a byteStride of 4 or 8";
-            }
-            break;
-    }
-    // compared before multiplying, so it can't wrap (a 32-bit size_t too)
-    if (static_cast<std::uint64_t>(layout.count) >
-        std::numeric_limits<std::size_t>::max() / static_cast<std::uint64_t>(stride)) {
-        return "its count * byteStride bytes are more than any memory holds";
-    }
-    return nullptr;
-}
+const char* meshopt_layout_refusal(const MeshoptLayout& layout) noexcept;
 // `size` bytes of `buffer` decoded into `view`, the count * stride bytes of an
 // accepted `layout`, and its filter undone in place: nullptr, or why the
 // bytes aren't that bufferView. Writes nothing past the view
 const char* meshopt_decode_view(const std::uint8_t* buffer, std::size_t size, const MeshoptLayout& layout,
                                 std::uint8_t* view) noexcept;
-// `count` rows of `stride` bytes encoded as `mode`, unfiltered, into
-// `encoded`: the vertex codec at version 0, as EXT_meshopt_compression
-// requires, and the index codecs at their default. Returns why it can't be,
-// or nothing: a layout meshopt_layout_refuses, or INDICES it can't encode.
+// The count * stride bytes of `view`, as an accepted `layout` with no filter,
+// encoded into `encoded`: the vertex codec at version 0, as
+// EXT_meshopt_compression requires, and the index codecs at their default,
+// version 1. nullptr, or why it can't be: INDICES it can't encode.
 // RuntimeError if meshoptimizer writes past the bound it gave
-std::string meshopt_encode_view(const std::uint8_t* view, std::size_t count, std::size_t stride, MeshoptMode mode,
+const char* meshopt_encode_view(const std::uint8_t* view, const MeshoptLayout& layout,
                                 std::vector<std::uint8_t>* encoded);
 
 // xatlas.cpp: a mesh cut into charts packed into a UV atlas: each output

@@ -1,6 +1,6 @@
 // check/verify/sandbox.cpp: what a sandboxed library can do to the host
 // (src/sandbox/sandbox.cpp), and what the host makes of it. The guest fails on
-// purpose (src/sandbox/guest.cpp, SelfTest), and every failure must end as the
+// purpose (src/sandbox/guest.cpp, SandboxSelfTest), and every failure must end as the
 // error it is, in this process, with the next call working as ever. Each
 // probe runs in a child of its own, so a probe the host gets wrong crashes
 // that child and is named, not this program. Prints
@@ -25,8 +25,7 @@
 
 namespace {
 
-// the guest's failures on purpose, as src/sandbox/guest.cpp numbers them
-enum class SelfTest : std::uint32_t { OUT_OF_BOUNDS = 1, UNREACHABLE, DEEP, OUT_OF_MEMORY, REPLY_PAST_MEMORY };
+using trimkit::SandboxSelfTest;
 
 int failures = 0;
 
@@ -50,10 +49,10 @@ std::string round_trip() {
     const std::vector<float> points = {0, 0, 0, 1, 0, 0, 0, 1, 0};
     const std::vector<std::uint32_t> triangles = {0, 1, 2};
     const std::vector<trimkit::DracoAttributeInput> attributes = {
-        {points.data(), trimkit::DracoComponent::FLOAT32, 3}};
+        {points.data(), trimkit::DracoComponent::FLOAT32, 3, 0}};
     std::vector<char> encoded;
     std::string refusal;
-    trimkit::sandbox_draco_encode(triangles, 3, attributes, {0}, -1, &encoded, &refusal);
+    trimkit::sandbox_draco_encode(triangles, 3, attributes, -1, &encoded, &refusal);
     if (!refusal.empty() || encoded.empty()) {
         return "draco refused to encode: " + refusal;
     }
@@ -115,7 +114,7 @@ void expect(const char* name, const std::function<void()>& call, const std::stri
     }
 }
 
-void selftest(SelfTest kind) { trimkit::sandbox_selftest(static_cast<std::uint32_t>(kind)); }
+void selftest(SandboxSelfTest kind) { trimkit::sandbox_selftest(kind); }
 
 }  // namespace
 
@@ -126,14 +125,16 @@ int main() {
             throw std::runtime_error(trip);
         }
     }, "returned");
-    expect("a read past its memory", [] { selftest(SelfTest::OUT_OF_BOUNDS); },
+    expect("a read past its memory", [] { selftest(SandboxSelfTest::OUT_OF_BOUNDS); },
            "RuntimeError: the selftest crashed: it read or wrote outside its memory");
-    expect("an abort", [] { selftest(SelfTest::UNREACHABLE); }, "RuntimeError: the selftest crashed: it aborted");
-    expect("recursion past its call stack", [] { selftest(SelfTest::DEEP); },
+    expect("an abort", [] { selftest(SandboxSelfTest::UNREACHABLE); }, "RuntimeError: the selftest crashed: it aborted");
+    expect("recursion past its call stack", [] { selftest(SandboxSelfTest::DEEP); },
            "RuntimeError: the selftest crashed: it nested too deeply");
-    expect("more memory than a guest counts", [] { selftest(SelfTest::OUT_OF_MEMORY); }, "MemoryError");
-    expect("a reply past its memory", [] { selftest(SelfTest::REPLY_PAST_MEMORY); },
+    expect("more memory than a guest counts", [] { selftest(SandboxSelfTest::OUT_OF_MEMORY); }, "MemoryError");
+    expect("a reply past its memory", [] { selftest(SandboxSelfTest::REPLY_PAST_MEMORY); },
            "RuntimeError: the selftest's reply lies outside its memory");
+    expect("its memory grown to 4 GB", [] { selftest(SandboxSelfTest::GROW_PAST_4GB); }, "MemoryError");
+    expect("operator new refused", [] { selftest(SandboxSelfTest::NEW_FAILS); }, "MemoryError");
     if (sizeof(std::size_t) == 8) {
         // a buffer the guest's 32 bits can't address, refused before a byte is read
         expect("a buffer past 4 GB", [] {

@@ -273,12 +273,7 @@ def cmd_test(args) -> None:
 # the C it links as it is, built once for every run
 VERIFIED = "src/sandbox/sandbox.cpp"
 VERIFY_LINKED = ("src/sandbox/sandbox.cpp", "src/allocator.cpp")
-VERIFY_UNCHANGED = (
-    "src/sandbox/generated/guest.c",
-    "src/sandbox/runtime.c",
-    "vendor/wabt/wasm2c/wasm-rt-impl.c",
-    "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
-)
+VERIFY_UNCHANGED = MANIFEST.upstreams["wabt"].sources
 
 
 def verify_guest(root: Path) -> None:
@@ -375,12 +370,21 @@ def planted_wheels(root: Path) -> dict[str, Path]:
     for path in {path for path, _ in planted.values()}:
         (source / path).write_text((ROOT / path).read_text())
     wheels = {}
+    generated = source / builder.GENERATED.relative_to(ROOT)
     for name, (path, mutated) in planted.items():
         (source / path).write_text(mutated)
+        # a bug in what the guest is made of is in the guest: built again
+        # with it, and put back fresh, so ninja compiles each again
+        in_guest = not builder.guest_current(source)
+        if in_guest:
+            guest(source)
         build.install(PYTHON, source=source, strict=True)
         (kept / name).mkdir(parents=True)
         wheels[name] = Path(shutil.copy(build.wheel, kept / name))
         (source / path).write_text((ROOT / path).read_text())
+        if in_guest:
+            for made in builder.GUEST_FILES:
+                shutil.copy(builder.GENERATED / made, generated / made)
     # and the build with no bug in it: the control the suite must pass under
     # the same command (planted_bugs_tested)
     build.install(PYTHON, source=source, strict=True)
@@ -2352,14 +2356,14 @@ CODE_MUTANTS = {
     "meshopt_stride_unbounded": PlantedBug(
         ("test",),
         (("if (stride < 4 || stride > 256 || stride % 4 != 0) {", "if (stride < 4 || stride % 4 != 0) {"),),
-        "src/trimkit.hpp",
+        "src/meshoptimizer.cpp",
         test_verdict="test_layouts_breaking_the_rules",
     ),
     # a filter undone over indices
     "meshopt_filter_on_any_mode": PlantedBug(
         ("test",),
         (('return "only ATTRIBUTES can have a filter";', "(void)0;"),),
-        "src/trimkit.hpp",
+        "src/meshoptimizer.cpp",
         test_verdict="test_layouts_breaking_the_rules",
     ),
     # -- the sandbox's host (src/sandbox/sandbox.cpp), each caught by its probe in check/verify/sandbox.cpp
@@ -2367,8 +2371,8 @@ CODE_MUTANTS = {
         ("verify",),
         (
             (
-                "    if (std::uint64_t{made.at} + made.size > memory->size) {\n"
-                "        throw std::runtime_error(std::string(made.library) +"
+                "    if (std::uint64_t{running.at} + running.size > memory->size) {\n"
+                "        throw std::runtime_error(std::string(library) +"
                 ' "\'s reply lies outside its memory");\n'
                 "    }\n",
                 "",
@@ -2385,7 +2389,7 @@ CODE_MUTANTS = {
     ),
     "guest_buffer_past_4_gb_wraps": PlantedBug(
         ("verify",),
-        (("    if (std::uint64_t{size} >= GUEST_BYTES) {\n        throw std::bad_alloc();\n    }\n", ""),),
+        (("    if (size >= GUEST_BYTES) {\n        throw std::bad_alloc();\n    }\n", ""),),
         "src/sandbox/sandbox.cpp",
         test_verdict="a buffer past 4 GB",
     ),
@@ -2740,6 +2744,8 @@ def cmd_update(args) -> None:
     vendor.update_actions()
     vendor.update_base_image()
     cmd_lock(args)
+    if not builder.guest_current():
+        guest()
     stubs(args.root, write=True)
     pins = ["trimkit.toml", "uv.lock", ".github", "scripts/docker"]
     run(tool("git"), "-C", ROOT, "diff", "--stat", "--", *pins)
@@ -2801,100 +2807,35 @@ def shader(write: bool) -> None:
         sys.exit("src/vulkan/spirv.hpp drifted from src/vulkan/*.comp; run `uv run scripts generate`")
 
 
-# The sandbox's guest (src/sandbox/sandbox.hpp): its runtime
+# The sandbox's guest (src/sandbox/draco.hpp): its runtime
 # (src/sandbox/guest.cpp) and every part trimkit.toml marks `guest`, compiled
 # by the image's wasi-sdk, then translated to C by its wasm2c, into
 # src/sandbox/generated/, which git never holds. Every build compiles that C
 # and src/sandbox/sandbox.cpp runs it. It's built again whenever what makes it
-# changes (`guest_inputs`), before any command that reads the sources, in the
-# image; CI builds it once and hands it to every wheel job, and every sdist
-# carries it
-SANDBOX = ROOT / "src" / "sandbox"
+# changes (builder.guest_inputs), before any command that reads the sources,
+# in the image; CI builds it once and hands it to the sdist and every wheel
+# job, and every sdist carries it
 WASI_SDK = Path("/opt/wasi-sdk")
 WABT = Path("/opt/wabt")
-GENERATED = builder.GENERATED
-# WebAssembly's 32 bits, with SIMD (which wasm2c's C does with SIMDe: without
-# it draco decodes 40% slower), and no exceptions: what can't be thrown is the
-# guest's trap (src/sandbox/guest.cpp)
-GUEST_COMPILE = (
-    "--target=wasm32-wasip1",
-    "-std=c++17",
-    "-O3",
-    "-DNDEBUG",
-    "-fno-exceptions",
-    "-msimd128",
-    "-mbulk-memory",
-    "-mnontrapping-fptoint",
-    "-msign-ext",
-    "-flto",
-)
-# a reactor, its entry points exported and nothing run at start; at most 4 GB,
-# all a guest of 32 bits addresses, and a stack of 1 MB in its own memory
-GUEST_LINK = (
-    "-mexec-model=reactor",
-    "-Wl,--gc-sections",
-    "-Wl,--strip-all",
-    "-Wl,--max-memory=4294967296",
-    "-Wl,-z,stack-size=1048576",
-)
 
 
-def guest_inputs() -> str:
+def guest(root: Path = ROOT) -> None:
     """
-    A digest of everything the guest's C is made from: the sources of the
-    parts trimkit.toml marks `guest`, src/sandbox/guest.cpp and what of ours
-    they include, every tracked file under their upstreams' include directories,
-    the flags, and the image that pins the toolchain. Its C says the digest it
-    was made from.
-    """
-    parts = [part for part in MANIFEST.parts.values() if part.guest]
-    directories = [ROOT / d for part in parts for u in part.upstreams for d in u.include]
-    files = {p for p in builder.tracked() if any(p.is_relative_to(d) for d in directories)}
-    files |= {u for part in parts for upstream in part.upstreams for u in upstream.compiled}
-    files.add(DOCKER / "Dockerfile")
-    pending = [part.source for part in parts if part.source is not None] + [SANDBOX / "guest.cpp"]
-    while pending:
-        source = pending.pop()
-        if source.is_file() and source not in files:
-            files.add(source)
-            included = re.findall(r'#include "([^"]+)"', source.read_text())
-            pending += [source.parent / name for name in included]
-    digest = hashlib.sha256(repr((GUEST_COMPILE, GUEST_LINK)).encode())
-    for path in sorted(files - builder.generated()):
-        digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()
-
-
-def guest_stamp(inputs: str) -> str:
-    return f"/* the sandbox's guest, made by `uv run scripts guest` from inputs {inputs} */\n"
-
-
-def guest_current() -> bool:
-    # whether src/sandbox/generated/ holds the guest the sources make now
-    made = GENERATED / "guest.c"
-    if not made.is_file() or not (GENERATED / "guest.h").is_file():
-        return False
-    with made.open() as file:
-        return file.readline() == guest_stamp(guest_inputs())
-
-
-def guest() -> None:
-    """
-    Build the guest from the parts trimkit.toml marks `guest` and src/sandbox/guest.cpp,
-    translate it with wasm2c, and write src/sandbox/generated/guest.{c,h}, each headed
-    by the digest of what made it.
+    Build the guest from `root`'s sources (this checkout, or an export with a
+    bug planted in them), translate it with wasm2c, and write its
+    src/sandbox/generated/guest.{h,c}, each headed by the digest of what made
+    it and each replaced whole, so a guest cut short is never current.
     """
     clang = WASI_SDK / "bin" / "clang++"
     if not clang.exists():
         sys.exit(f"{clang} is missing: the guest is built in the image (scripts/docker/Dockerfile)")
-    parts = [part for part in MANIFEST.parts.values() if part.guest]
-    upstreams = list({u.name: u for part in parts for u in part.upstreams}.values())
-    headers = [w for u in upstreams for d in u.include for w in ("-isystem", str(ROOT / d))]
+    upstreams = builder.guest_upstreams()
+    headers = [w for u in upstreams for d in u.include for w in ("-isystem", str(root / d))]
     headers += [f"-D{name}" for u in upstreams for name in u.defines]
-    vendored = [s for u in upstreams for s in u.compiled]
-    ours = [part.source for part in parts if part.source is not None] + [SANDBOX / "guest.cpp"]
+    vendored = [root / s.relative_to(ROOT) for u in upstreams for s in u.compiled]
+    ours = [root / s.relative_to(ROOT) for s in builder.guest_sources()]
     warned = [*builder.WARNINGS.compile, *builder.STRICT.compile]
-    stamp = guest_stamp(guest_inputs())
+    stamp = builder.guest_stamp(builder.guest_inputs(root))
     with tempfile.TemporaryDirectory() as fresh:
         built = Path(fresh)
 
@@ -2902,25 +2843,25 @@ def guest() -> None:
             index, source = job
             out = built / f"{index:04d}-{source.stem}.o"
             quiet = ["-w"] if source in vendored else warned
-            ours = f"-I{ROOT / 'src'}"
-            run(clang, *GUEST_COMPILE, *quiet, ours, *headers, "-c", source, "-o", out, capture=True)
+            run(clang, *builder.GUEST_COMPILE, *quiet, *headers, "-c", source, "-o", out, capture=True)
             return out
 
         with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
             objects = list(pool.map(compile_one, enumerate([*vendored, *ours])))
         module = built / "guest.wasm"
-        run(clang, *GUEST_COMPILE, *GUEST_LINK, *objects, "-o", module, capture=True)
-        run(WABT / "bin" / "wasm2c", module, "--module-name=guest", "-o", built / "guest.c", capture=True)
-        GENERATED.mkdir(exist_ok=True)
-        # the header first, then the C that names it, so a half-written
-        # guest is never current
-        for name in ("guest.h", "guest.c"):
-            (GENERATED / name).write_text(stamp + (built / name).read_text())
+        run(clang, *builder.GUEST_COMPILE, *builder.GUEST_LINK, *objects, "-o", module, capture=True)
+        run(WABT / "bin" / "wasm2c", module, *builder.GUEST_WASM2C, "-o", built / "guest.c", capture=True)
+        generated = root / builder.GENERATED.relative_to(ROOT)
+        generated.mkdir(exist_ok=True)
+        for name in builder.GUEST_FILES:
+            written = generated / f"{name}.partial"
+            written.write_text(stamp + (built / name).read_text())
+            os.replace(written, generated / name)
 
 
 def cmd_guest(args) -> None:
     # the sandbox's guest, built when src/sandbox/generated/ isn't what the sources make
-    if not guest_current():
+    if not builder.guest_current():
         guest()
 
 
@@ -3024,8 +2965,9 @@ def docker_cores(cores: int) -> list[str]:
 ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro"}
 SANITIZED = {"asan", "tsan", "fuzz"}
 WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
-# what never reads the guest's C (src/sandbox/generated/): every other command has it
-# built first when the sources have moved on from it (`guest`)
+# what never reads the guest's C (src/sandbox/generated/), and `update`, which
+# builds it once it has vendored: every other command has it built first when
+# the sources have moved on from it (`guest`)
 WITHOUT_GUEST = {"guest", "image", "lock", "outdated", "update", "format", "clang_format", "ruff", "actions"}
 
 
@@ -3172,7 +3114,7 @@ def main() -> None:
     # the command and its own options, as given, for `in_image` to pass on
     args.given = argv[argv.index(args.command) :]
     try:
-        if args.command not in WITHOUT_GUEST and not guest_current():
+        if args.command not in WITHOUT_GUEST and not builder.guest_current():
             if args.inside:
                 sys.exit("src/sandbox/generated/ isn't what the sources make: run `uv run scripts guest`")
             # built in the image, the one place with its toolchain

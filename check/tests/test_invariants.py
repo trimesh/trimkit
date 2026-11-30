@@ -585,13 +585,9 @@ def test_draco_refuses_only_big_endian():
     rows = np.zeros((4, 4), np.uint8)
     attributes = np.array([trimkit.exchange.MeshoptMode.ATTRIBUTES], dtype=np.int64)
     if LITTLE_ENDIAN:
-        buffer = trimkit.exchange.draco_encode(faces, position, kind)
-        assert len(trimkit.exchange.draco_decode([buffer])[0][0]) == len(faces)
-        [encoded] = trimkit.exchange.meshopt_encode([rows], attributes)
-        [view] = trimkit.exchange.meshopt_decode([encoded], np.array([[4, 4, 0, 0]], dtype=np.int64))
-        assert np.array_equal(view, rows)
-        return
+        return  # where they work, as test_draco and test_meshoptimizer show
     for format_name, refused in (
+        ("the sandbox", lambda: trimkit.exchange._sandbox_selftest(1)),
         ("draco", lambda: trimkit.exchange.draco_encode(faces, position, kind)),
         ("draco", lambda: trimkit.exchange.draco_decode([np.zeros(8, np.uint8)])),
         ("meshopt", lambda: trimkit.exchange.meshopt_encode([rows], attributes)),

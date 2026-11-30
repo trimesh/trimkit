@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from helpers import box, sphere, volume
+from helpers import LITTLE_ENDIAN, box, sphere, volume
 
 import trimkit
 
@@ -95,9 +95,7 @@ def test_faces_must_index_the_vertices():
 
 MODE = trimkit.exchange.MeshoptMode
 FILTER = trimkit.exchange.MeshoptFilter
-meshopt_skip = pytest.mark.skipif(
-    __import__("sys").byteorder != "little", reason="meshopt refuses big-endian machines"
-)
+meshopt_skip = pytest.mark.skipif(not LITTLE_ENDIAN, reason="meshopt refuses big-endian machines")
 
 
 def modes(*values):
@@ -142,7 +140,8 @@ def test_indices_round_trip(stride):
     triangles = rng.integers(0, top, (300, 3))
     # TRIANGLES keeps each triangle and their order, but may start one at another of its vertices
     [buffer] = trimkit.exchange.meshopt_encode([index_rows(triangles, stride)], modes(MODE.TRIANGLES))
-    assert buffer[0] & 0xF0 == 0xE0
+    # the index codecs' version 1: headers 0xe1 and 0xd1
+    assert buffer[0] == 0xE1
     [view] = trimkit.exchange.meshopt_decode([buffer], layouts([900, stride, MODE.TRIANGLES, FILTER.NONE]))
     decoded = view.view(np.uint16 if stride == 2 else np.uint32).reshape(-1, 3).astype(np.int64)
     rotations = [np.roll(triangles, -k, axis=1) for k in range(3)]
@@ -150,7 +149,7 @@ def test_indices_round_trip(stride):
     # INDICES keeps every index exactly, that no neighbour jumps 2**30 from
     sequence = rng.integers(0, min(top, 2**30), 1000)
     [buffer] = trimkit.exchange.meshopt_encode([index_rows(sequence, stride)], modes(MODE.INDICES))
-    assert buffer[0] & 0xF0 == 0xD0
+    assert buffer[0] == 0xD1
     [view] = trimkit.exchange.meshopt_decode([buffer], layouts([1000, stride, MODE.INDICES, FILTER.NONE]))
     assert np.array_equal(view.view(np.uint16 if stride == 2 else np.uint32).ravel(), sequence)
 
@@ -183,25 +182,44 @@ def test_a_batch_is_its_buffers_one_at_a_time():
     assert trimkit.exchange.meshopt_encode([], modes()) == []
 
 
+# Each filter's answer for bytes whose decoding is exact on every path, SSE,
+# NEON and scalar. Only 16-bit OCTAHEDRAL and COLOR are: their 8-bit SIMD
+# paths scale by a reciprocal estimate, as gltfpack's own readers accept
+FILTERED = [
+    # x and y of an axis, and the 1 the octahedron's z encodes at that bit count; w kept
+    (
+        FILTER.OCTAHEDRAL,
+        8,
+        np.int16,
+        [[0, -32767, 32767, 1], [0, 0, 32767, -9]],
+        [[0, -32767, 0, 1], [0, 0, 32767, -9]],
+    ),
+    # the identity, its largest component w (index 3) or x (0) at scale 4095
+    (
+        FILTER.QUATERNION,
+        8,
+        np.int16,
+        [[0, 0, 0, 4095], [0, 0, 0, 4092]],
+        [[0, 0, 0, 32767], [32767, 0, 0, 0]],
+    ),
+    # m * 2**e, e in the top byte, both signed: 3 / 2, 5 and -4
+    (FILTER.EXPONENTIAL, 12, np.uint32, [[0xFF000003, 0x00000005, 0x02FFFFFF]], None),
+    # YCoCg white and black at full alpha, 15 bits a channel
+    (FILTER.COLOR, 8, np.uint16, [[32767, 0, 0, 32767], [0, 0, 0, 32767]], [[65535] * 4, [0, 0, 0, 65535]]),
+]
+
+
 @meshopt_skip
-def test_filters_decode_to_their_types():
-    # an encoder's filtered bytes stand in for gltfpack's here: OCTAHEDRAL and
-    # COLOR bytes of zeros still decode, to vectors of the right size
-    count = 64
-    for flt, stride in ((FILTER.OCTAHEDRAL, 4), (FILTER.OCTAHEDRAL, 8), (FILTER.QUATERNION, 8),
-                        (FILTER.EXPONENTIAL, 12), (FILTER.COLOR, 4), (FILTER.COLOR, 8)):  # fmt: skip
-        rows = np.zeros((count, stride), np.uint8)
-        [buffer] = trimkit.exchange.meshopt_encode([rows], modes(MODE.ATTRIBUTES))
-        [view] = trimkit.exchange.meshopt_decode([buffer], layouts([count, stride, MODE.ATTRIBUTES, flt]))
-        assert view.shape == (count, stride)
-    # EXPONENTIAL of a zero mantissa is 0.0, whatever the exponent
-    rows = np.zeros((count, 4), np.uint8)
-    rows[:, 3] = 7
+@pytest.mark.parametrize(("flt", "stride", "dtype", "given", "wanted"), FILTERED)
+def test_filters_decode_to_their_values(flt, stride, dtype, given, wanted):
+    rows = np.ascontiguousarray(given, dtype=dtype).view(np.uint8).reshape(-1, stride)
     [buffer] = trimkit.exchange.meshopt_encode([rows], modes(MODE.ATTRIBUTES))
-    [view] = trimkit.exchange.meshopt_decode(
-        [buffer], layouts([count, 4, MODE.ATTRIBUTES, FILTER.EXPONENTIAL])
-    )
-    assert np.array_equal(view.view(np.float32), np.zeros((count, 1), np.float32))
+    [view] = trimkit.exchange.meshopt_decode([buffer], layouts([len(rows), stride, MODE.ATTRIBUTES, flt]))
+    assert view.shape == rows.shape
+    if flt == FILTER.EXPONENTIAL:
+        assert view.view(np.float32).tolist() == [[1.5, 5.0, -4.0]]
+    else:
+        assert view.view(dtype).tolist() == wanted
 
 
 @meshopt_skip
@@ -244,15 +262,15 @@ def test_streams_that_are_not_their_layout_are_refused():
     cases = [
         ([buffer], [100, 4, MODE.INDICES, FILTER.NONE], "not a meshopt stream of its mode"),
         ([buffer[:20]], attributes, "end before the stream does"),
-        ([buffer], [50, 8, MODE.ATTRIBUTES, FILTER.NONE], "data is left after it"),
+        ([buffer + b"\0"], attributes, "data is left after it"),
     ]
     for buffers, row, message in cases:
         with pytest.raises(ValueError, match=rf"^buffers\[0\] can't be decoded: .*{message}"):
             trimkit.exchange.meshopt_decode(buffers, layouts(row))
     # every corruption decodes or is refused, never crashes, alone and all at once
     rng = np.random.default_rng(1)
-    corrupted, decoded, refused = [], 0, 0
-    for _ in range(200):
+    corrupted, decoded, refused, first_refused = [], 0, 0, None
+    for i in range(200):
         raw = np.frombuffer(buffer, dtype=np.uint8).copy()
         hit = rng.integers(0, len(raw), 4)
         raw[hit] = rng.integers(0, 256, 4)
@@ -262,8 +280,9 @@ def test_streams_that_are_not_their_layout_are_refused():
             decoded += 1
         except ValueError:
             refused += 1
+            first_refused = i if first_refused is None else first_refused
     assert decoded > 0 and refused > 0, (decoded, refused)
-    with pytest.raises(ValueError, match=r"^buffers\[\d+\] can't be decoded"):
+    with pytest.raises(ValueError, match=rf"^buffers\[{first_refused}\] can't be decoded"):
         trimkit.exchange.meshopt_decode(corrupted, layouts(*[attributes] * len(corrupted)))
 
 
@@ -276,3 +295,8 @@ def test_encode_refuses_what_it_cant_encode():
         trimkit.exchange.meshopt_encode(views, modes(MODE.ATTRIBUTES, MODE.TRIANGLES))
     with pytest.raises(ValueError, match="one entry per view"):
         trimkit.exchange.meshopt_encode([np.zeros((3, 4), np.uint8)], modes())
+    # one view or buffer where the list goes
+    with pytest.raises(TypeError, match=r"^views must be a sequence .* not one alone"):
+        trimkit.exchange.meshopt_encode(np.zeros((3, 4), np.uint8), modes(MODE.ATTRIBUTES))
+    with pytest.raises(TypeError, match=r"^buffers must be a sequence .* not one alone"):
+        trimkit.exchange.meshopt_decode(b"\xa0", layouts([0, 4, MODE.ATTRIBUTES, FILTER.NONE]))

@@ -44,11 +44,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     integer[0] = lowest;
     integer[1] = highest;
     const std::vector<trimkit::DracoAttributeInput> attributes = {
-        {position.data(), trimkit::DracoComponent::FLOAT32, 3}, {integer.data(), trimkit::DracoComponent::INT32, 1}};
-    const std::vector<std::int64_t> kinds = {0, 4};  // POSITION, GENERIC
+        // POSITION and GENERIC
+        {position.data(), trimkit::DracoComponent::FLOAT32, 3, 0},
+        {integer.data(), trimkit::DracoComponent::INT32, 1, 4}};
     std::vector<char> encoded;
-    if (!trimkit::draco_encode_mesh(triangles.data(), triangles.size(), points, attributes, kinds, bits, &encoded)
-             .empty()) {
+    if (!trimkit::draco_encode_mesh(triangles.data(), triangles.size(), points, attributes, bits, &encoded).empty()) {
         if (!too_wide) {
             __builtin_trap();
         }

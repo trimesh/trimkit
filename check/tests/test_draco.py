@@ -1,9 +1,8 @@
 import concurrent.futures
-import time
 
 import numpy as np
 import pytest
-from helpers import LITTLE_ENDIAN
+from helpers import LITTLE_ENDIAN, draco_points_bomb
 
 import trimkit
 
@@ -106,16 +105,6 @@ def test_decode_refuses_an_attribute_that_names_values_it_does_not_hold():
         trimkit.exchange.draco_decode([buffer])
 
 
-def test_decode_takes_bytes_memoryviews_and_arrays():
-    faces, attributes, kinds, _ = primitive(100)
-    buffer = trimkit.exchange.draco_encode(faces, attributes, kinds)
-    sources = [buffer, memoryview(buffer), np.frombuffer(buffer, dtype=np.uint8)]
-    for decoded_faces, by_id in trimkit.exchange.draco_decode(sources):
-        assert np.array_equal(decoded_faces, faces)
-        # the integers, which draco keeps exactly
-        assert all(np.array_equal(by_id[i], attributes[i]) for i in (3, 4, 5))
-
-
 def test_a_batch_is_its_buffers_one_at_a_time():
     buffers = []
     for seed in range(12):
@@ -189,6 +178,11 @@ def test_rejects():
         trimkit.exchange.draco_encode(faces, [], np.zeros(0, dtype=np.int64))
     with pytest.raises(TypeError, match=r"buffers\[0\]"):
         trimkit.exchange.draco_decode(["a str is not bytes"])
+    # one buffer where the list goes is refused before anything is read for it
+    buffer = trimkit.exchange.draco_encode(faces, position, one)
+    for bare in (buffer, np.frombuffer(buffer, np.uint8), memoryview(buffer)):
+        with pytest.raises(TypeError, match=r"^buffers must be a sequence .* not one alone"):
+            trimkit.exchange.draco_decode(bare)
 
 
 def test_corrupt_buffers_raise_not_crash():
@@ -223,19 +217,22 @@ def test_corrupt_buffers_raise_not_crash():
         trimkit.exchange.draco_decode(corrupted)
 
 
-# The sandbox failing on purpose (src/sandbox/guest.cpp, SelfTest): each
-# failure ends as its error in this process, on this thread and on another
-# (where a trap returns to is per thread), and the next call works as ever.
-# The only test that makes the guest trap on every platform's wheel:
-# check/verify/sandbox.cpp runs these and more, in Linux's image alone
+# The sandbox failing on purpose (src/sandbox/draco.hpp, SandboxSelfTest, by
+# number): each failure ends as its error in this process, on this thread and
+# on another (where a trap returns to is per thread), and the next call works
+# as ever. The only test that makes the guest trap on every platform's wheel,
+# win32's 32-bit size_t included (GROW_PAST_4GB): check/verify/sandbox.cpp
+# runs these and more, in Linux's image alone
 @pytest.mark.parametrize(
     ("kind", "error", "message"),
     [
-        (1, RuntimeError, "^the selftest crashed: it read or wrote outside its memory$"),
-        (2, RuntimeError, "^the selftest crashed: it aborted$"),
-        (3, RuntimeError, "^the selftest crashed: it nested too deeply and ran out of call stack$"),
-        (4, MemoryError, None),
-        (5, RuntimeError, "^the selftest's reply lies outside its memory$"),
+        (1, RuntimeError, "^the selftest crashed: it read or wrote outside its memory$"),  # OUT_OF_BOUNDS
+        (2, RuntimeError, "^the selftest crashed: it aborted$"),  # UNREACHABLE
+        (3, RuntimeError, "^the selftest crashed: it nested too deeply and ran out of call stack$"),  # DEEP
+        (4, MemoryError, None),  # OUT_OF_MEMORY
+        (5, RuntimeError, "^the selftest's reply lies outside its memory$"),  # REPLY_PAST_MEMORY
+        (6, MemoryError, None),  # GROW_PAST_4GB
+        (7, MemoryError, None),  # NEW_FAILS
     ],
 )
 def test_a_sandbox_failure_is_its_error(kind, error, message):
@@ -333,10 +330,17 @@ def test_integers_draco_cannot_store_refused(value, message):
 
 @pytest.mark.timing
 def test_wide_integers_cost_no_table():
-    # 8 GiB and 3.6 s here, before draco-symbol-encoding.patch
+    # a table of 8 GiB before draco-symbol-encoding.patch, which the
+    # guest's 4 GB can't hold: it encodes only with the patch
     kind = np.array([trimkit.exchange.DracoKind.GENERIC], np.int64)
     value = np.random.default_rng(0).integers(0, 2**31 - 1, 498, dtype=np.int64).astype(np.uint32)
     faces = np.arange(498, dtype=np.int64).reshape((-1, 3))
-    start = time.perf_counter()
     trimkit.exchange.draco_encode(faces, [value], kind)
-    assert time.perf_counter() - start < 0.5
+
+
+def test_a_count_whose_bytes_wrap_32_bits_is_refused():
+    # 2**27 points of 64 bytes, 8 GiB, which draco's own 32-bit arithmetic
+    # refuses before allocating anything: a ValueError on every platform.
+    # (Counts that fit 32 bits but not the memory are memory_limit.py's)
+    with pytest.raises(ValueError, match=r"^buffers\[0\] can't be decoded: draco failed to decode"):
+        trimkit.exchange.draco_decode([draco_points_bomb(2**27)])

@@ -9,7 +9,7 @@ std::ios_base_library_init, which --gc-sections can't drop. That starts
 cout, cin, cerr and every locale facet in each process. Measured 2026-11-28
 on the x86_64 dev build, in a statically linked decoder program trimkit no
 longer ships: they were 458 KB of its 1,026 KB. draco is now built only for
-its WebAssembly guest (src/guest.cpp) and the fuzzers, where the same
+its WebAssembly guest (src/sandbox/guest.cpp) and the fuzzers, where the same
 include would pull libc++'s streams and locales into the guest.
 
 --- a/src/draco/compression/expert_encode.cc

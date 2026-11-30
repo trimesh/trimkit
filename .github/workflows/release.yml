@@ -54,10 +54,10 @@ jobs:
           name: guest
           path: src/sandbox/generated/
 
-  # its commands run in the image, so they build the guest themselves, and
-  # needn't wait for the guest job
+  # with the guest job's C, so the sdist carries the very guest the wheels do
   sdist:
     name: lint and sdist
+    needs: guest
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -69,6 +69,10 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: src/sandbox/generated
       # the fast checks, then those that need a build, then the sdist from
       # the tracked files, built and tested on its own: no sdist to publish
       # unless all of them pass

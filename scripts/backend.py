@@ -136,10 +136,13 @@ def build(config: builder.Config) -> builder.Target:
     Write the plan and run ninja on it: the extension, and in fuzz builds the
     harnesses, all in `config.build_dir`.
     """
-    if not (builder.GENERATED / "guest.c").is_file():
+    # the guest's C its sources make now: an sdist carries it, and one whose
+    # draco sources were patched since carries a guest that isn't theirs
+    if not builder.guest_current():
         sys.exit(
-            "src/sandbox/generated/guest.c, the sandbox's guest as C, is missing: it's built from its "
-            "sources by `uv run scripts guest` (in Docker), and every sdist carries it"
+            "src/sandbox/generated/, the sandbox's guest as C, is missing or isn't what its sources "
+            "make: build it with `uv run scripts guest` from a checkout of trimkit (in Docker, with "
+            "wasi-sdk and wabt's wasm2c), as every sdist carries it"
         )
     target = builder.Target.current(config)
     builder.write(target)

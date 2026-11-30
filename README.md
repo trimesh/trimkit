@@ -149,8 +149,8 @@ Everything below this line is LLM output.
 | `__version__` | This package's version.<br>`isinstance(trimkit.__version__, str)` |
 | `Mesh` | A triangle mesh as the scenes take it and `decompose` returns it: a (vertices, faces) pair of (n, 3) float64 vertices and (m, 3) int64 triangle indices into them, given as a tuple, list or any sequence of two.<br>`mesh: trimkit.Mesh = (np.zeros((3, 3)), np.array([[0, 1, 2]], dtype=np.int64))` |
 | `exchange.DracoKind` | What a draco attribute holds, as `draco_encode` takes it.<br>`POSITION, NORMAL, TEXCOORD, COLOR, GENERIC` |
-| `exchange.MeshoptMode` | How a meshopt bufferView is encoded: the extension's `mode`.<br>`ATTRIBUTES, TRIANGLES, INDICES` |
-| `exchange.MeshoptFilter` | What a meshopt bufferView's bytes are filtered by: the extension's `filter`.<br>`NONE, OCTAHEDRAL, QUATERNION, EXPONENTIAL, COLOR` |
+| `exchange.MeshoptMode` | How a meshopt bufferView is encoded: the extension's `mode`, by the same name.<br>`ATTRIBUTES, TRIANGLES, INDICES` |
+| `exchange.MeshoptFilter` | What a meshopt bufferView's bytes are filtered by: the extension's `filter`, by the same name.<br>`NONE, OCTAHEDRAL, QUATERNION, EXPONENTIAL, COLOR` |
 | `exchange.draco_encode` | Compress a glTF triangle primitive, keeping vertex order.<br>`buffer = trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds)` |
 | `exchange.draco_decode` | Decompress glTF draco buffers, every one at once.<br>`meshes = trimkit.exchange.draco_decode([buffer])` |
 | `exchange.meshopt_decode` | Decompress glTF meshopt bufferViews, every one at once.<br>`views = trimkit.exchange.meshopt_decode([buffer], layouts)` |
@@ -218,7 +218,7 @@ The pool only uses cores the process is allowed to use, and it respects a Linux 
 
 ### Compressed glTF
 
-glTF is a file format for 3D scenes. Two of its extensions compress meshes: `KHR_draco_mesh_compression` (draco) and `EXT_meshopt_compression` (meshopt). `trimkit.exchange` encodes and decodes both. Each decode takes a list of buffers and decodes all of them at once, on every core, so one call per file is the fast way to use it.
+glTF is a file format for 3D scenes. Two of its extensions compress meshes: `KHR_draco_mesh_compression` (draco) and `EXT_meshopt_compression` (meshopt; its successor `KHR_meshopt_compression` decodes too). `trimkit.exchange` encodes and decodes both. Each decode takes a list of buffers and decodes all of them at once, on every core, so one call per file is the fast way to use it.
 
 Draco runs in trimkit's sandbox (see the next section). Meshopt runs as normal code. Its decoders are small, and its header says they are ["safe to use for untrusted input"](https://github.com/zeux/meshoptimizer/blob/master/src/meshoptimizer.h). They are fuzzed by their author and by [OSS-Fuzz](https://github.com/google/oss-fuzz/blob/master/projects/meshoptimizer/project.yaml). trimkit also checks each buffer's layout against the extension's rules before any bytes are read. In the sandbox meshopt ran 2.5 to 8 times slower, which bought little.
 
@@ -240,9 +240,9 @@ trimkit does something similar. Sandboxed code is compiled to WebAssembly, then 
 | can only call the seven functions trimkit hands it, which all fail, and one that reports running out of memory | open files, use the network, start programs, or read the clock |
 | gets a fresh copy of that memory for every call, which costs about 40 microseconds | carry anything from one buffer to the next |
 
-trimkit then checks every byte of the answer as if an attacker wrote it. If a bad file crashes draco or takes it over, the call raises `RuntimeError` and Python keeps running. A call that needs more memory than there is raises `MemoryError`. The sandbox addresses 32 bits, so one call can use at most 4 GB. It starts at about 1 MB and grows only as the library asks. It keeps its own copy of each input and its answer, so a very large mesh needs more free memory than it would natively. The tests make the sandbox fail on purpose in each of these ways (`check/verify/sandbox.cpp`), plant bugs in the code that handles each one, and must catch every bug.
+trimkit then checks every byte of the answer as if an attacker wrote it. If a bad file crashes draco or takes it over, the call raises `RuntimeError` and Python keeps running. A call that needs more memory than there is raises `MemoryError`. The sandbox addresses 32 bits, so one call can use at most 4 GB (less one 64 KB page). It starts at about 1 MB and grows only as the library asks. It keeps its own copy of each input and its answer, so a very large mesh needs more free memory than it would natively. The tests make the sandbox fail on purpose in each of these ways (`check/verify/sandbox.cpp`), plant bugs in the code that handles each one, and must catch every bug.
 
-Everything lives in `src/sandbox/`. `sandbox.hpp` explains how it works and lists the five steps to sandbox another library: give it a part in `trimkit.toml` marked `guest = true`, then write its header, its code inside the sandbox, its calls from outside, and a test. The C that wasm2c writes is about 7 MB, so git doesn't keep it. The build makes it inside its Docker container (`uv run scripts guest`) whenever the sandboxed code changes, and the sdist includes it, so installing from the sdist needs no WebAssembly tools.
+Everything lives in `src/sandbox/`, and `draco.hpp` explains how it works. The C that wasm2c writes is about 7 MB, so git doesn't keep it. The build makes it inside its Docker container (`uv run scripts guest`) whenever the sandboxed code changes, and the sdist includes it, so installing from the sdist needs no WebAssembly tools.
 
 An earlier version ran draco in a separate locked-down program instead. That needed a different lock-down on every system, cost about 1 ms a call to start, and failed wherever a host blocks starting programs. The sandbox works the same everywhere Python runs.
 

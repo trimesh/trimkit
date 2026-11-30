@@ -43,11 +43,12 @@
 #   fuzz               libFuzzer harnesses check/fuzz/HARNESS.cpp, linked with
 #                      the part's unit, the very object the extension links
 #   seeds              a program check/fuzz/SEEDS.cpp writing seeds for harness NAME
-#   guest              true for a sandboxed library (src/sandbox/sandbox.hpp):
+#   guest              true for a sandboxed library (src/sandbox/draco.hpp):
 #                      its unit, src/sandbox/NAME.cpp, is compiled into the
 #                      sandbox's guest by `uv run scripts guest`, never into
 #                      the module, and natively only for its fuzz harnesses
-#                      and the checks of our code
+#                      and the checks of our code. A part that isn't a
+#                      guest may keep its unit there too (the sandbox's host)
 #
 # [extension], the one extension, the package `trimkit` itself:
 #   budget             the most bytes it may be stripped in a wheel, about
@@ -207,10 +208,10 @@ sources = ["vendor/draco/src/draco/**/*.cc"]
 include = ["vendor/draco/src", "src/config"]
 
 [upstream.draco.patches]
-"draco-no-edgebreaker-encoder.patch" = "6e4c7e68902469fb329db9e82d63c5a0eda947d1e8ff95303d7e2a4f6d288db3"
-"draco-no-iostream.patch" = "2461de333d5377c9a62abbc1335781f86eb1f221f26c728d902510cd7592130f"
-"draco-one-probability-sort.patch" = "b20bb19e18b6aad1f368105d7d4241a69e01b4cb04a838890273c174d0dd3143"
-"draco-symbol-encoding.patch" = "7d3c5269e41ecbf423711171411be8d71407b1344e5f843e9f91e2c7b8f6489a"
+"draco-no-edgebreaker-encoder.patch" = "0441c925bd31b923cf00d6785188e12fa3ff2bf858ec9ca71ed2553658b57826"
+"draco-no-iostream.patch" = "3021e1836235ef18d551eea64fe065b9972d39d4255633fc3de9a395e68d313d"
+"draco-one-probability-sort.patch" = "a59ac1018b6121a3b0c34f732bd94ec4f077a91c8e4d9569661f4164021e80da"
+"draco-symbol-encoding.patch" = "8fdc5f052152d05170b24363e9dd68a132b66974b8d47f7c99240fdf9280608b"
 
 [upstream.tinybvh]
 repo = "jbikker/tinybvh"
@@ -267,31 +268,27 @@ include = ["vendor/meshoptimizer/src"]
 "meshoptimizer-clang-windows-neon.patch" = "578d9de458e40f7c8560444ac27ae81e41002788e13c94a3cc83eddd616277fc"
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,
-# traps and the call stack's depth. The guest's C
-# (src/sandbox/generated/guest.c) and the host's (src/sandbox/runtime.c: the
-# guest's memory through the door, and each call's trap) are compiled with it
+# tables, traps and the call stack's depth. The guest's C
+# (src/sandbox/generated/guest.c) and the runtime, included whole by
+# src/sandbox/runtime.c with its allocations through the door, are what it
+# compiles
 [upstream.wabt]
 repo = "WebAssembly/wabt"
 ref = "1.0.42"
 commit = "ff0ef7e0009402740c805a9744c09b05be063e48"
-tree_sha256 = "57d80d71c611bc48aa4e35f27aebedcda11157a3fd63c1ffaa3e3b44a5b4e0b6"
+tree_sha256 = "120d2b6f7c2d2d5450a3bbfc2c9bea816b3e91f85e9b4368d867f6d34d9d343d"
 spdx = "Apache-2.0"
 # its LICENSE is the bare Apache text: this is the notice its sources carry
 copyright = "Copyright 2018 WebAssembly Community Group participants"
-# the unwinding runtime's unit, which no header of its name brings
-keep = ["LICENSE", "wasm2c/wasm-rt-exceptions-impl.c"]
+keep = ["LICENSE"]
 requires = ["simde"]
-sources = [
-    "src/sandbox/generated/guest.c",
-    "src/sandbox/runtime.c",
-    "vendor/wabt/wasm2c/wasm-rt-impl.c",
-    "vendor/wabt/wasm2c/wasm-rt-exceptions-impl.c",
-]
+sources = ["src/sandbox/generated/guest.c", "src/sandbox/runtime.c"]
 include = ["vendor/wabt/wasm2c", "src/sandbox/generated"]
 
 [upstream.wabt.defines]
 "WASM_RT_USE_MMAP=0" = "memory from the allocation door, grown as asked, never a reservation the door can't see"
 "WASM_RT_MEMCHECK_BOUNDS_CHECK=1" = "every access checked in code: no signal handler in Python's process"
+"WASM_RT_MAX_CALL_STACK_DEPTH=500" = "wabt's own default, pinned: a guest frame is at most about 920 bytes of the host's stack (clang -O2, x86-64), so the deepest guest is about 460 KB of the calling thread's"
 
 # WebAssembly's SIMD in portable C, which wasm2c's C of the guest uses
 [upstream.simde]
@@ -411,7 +408,7 @@ fuzz = ["svgpath", "svgpath_format"]
 upstreams = ["meshoptimizer"]
 fuzz = ["meshoptimizer", "meshoptimizer_codec"]
 
-# the sandbox's host (src/sandbox/sandbox.hpp): the guest as the C wasm2c
+# the sandbox's host (src/sandbox/sandbox.cpp): the guest as the C wasm2c
 # made of it (src/sandbox/generated/, built by `uv run scripts guest`), its
 # runtime, and each call run in a fresh instance
 [part.sandbox]

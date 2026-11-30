@@ -78,8 +78,70 @@ void trimkit::simplify_mesh(const double* vertices, std::size_t vertex_count, co
 //
 // Each bufferView is one call of meshoptimizer's decoder for its mode, then
 // its filter's in place. Its layout was checked first (meshopt_layout_refusal,
-// trimkit.hpp): the decoders read only the buffer they are handed, and were
+// below): the decoders read only the buffer they are handed, and were
 // written for untrusted files, but check none of the layout themselves
+
+const char* trimkit::meshopt_layout_refusal(const MeshoptLayout& layout) noexcept {
+    if (!indexes(layout.mode, MESHOPT_MODES)) {
+        return "its mode is not a MeshoptMode";
+    }
+    if (!indexes(layout.filter, MESHOPT_FILTERS)) {
+        return "its filter is not a MeshoptFilter";
+    }
+    if (layout.count < 0) {
+        return "its count must be at least 0";
+    }
+    const auto mode = static_cast<MeshoptMode>(layout.mode);
+    const auto filter = static_cast<MeshoptFilter>(layout.filter);
+    const std::int64_t stride = layout.stride;
+    switch (mode) {
+        case MeshoptMode::ATTRIBUTES:
+            if (stride < 4 || stride > 256 || stride % 4 != 0) {
+                return "ATTRIBUTES needs a byteStride that is a multiple of 4, from 4 to 256";
+            }
+            break;
+        case MeshoptMode::TRIANGLES:
+            if (layout.count % 3 != 0) {
+                return "TRIANGLES needs a count that is a multiple of 3";
+            }
+            [[fallthrough]];
+        case MeshoptMode::INDICES:
+            if (stride != 2 && stride != 4) {
+                return "TRIANGLES and INDICES need a byteStride of 2 or 4";
+            }
+            break;
+    }
+    if (filter != MeshoptFilter::NONE && mode != MeshoptMode::ATTRIBUTES) {
+        return "only ATTRIBUTES can have a filter";
+    }
+    switch (filter) {
+        case MeshoptFilter::NONE:
+        case MeshoptFilter::EXPONENTIAL:  // any multiple of 4, as ATTRIBUTES is
+            break;
+        case MeshoptFilter::OCTAHEDRAL:
+            if (stride != 4 && stride != 8) {
+                return "OCTAHEDRAL needs a byteStride of 4 or 8";
+            }
+            break;
+        case MeshoptFilter::QUATERNION:
+            if (stride != 8) {
+                return "QUATERNION needs a byteStride of 8";
+            }
+            break;
+        case MeshoptFilter::COLOR:
+            if (stride != 4 && stride != 8) {
+                return "COLOR needs a byteStride of 4 or 8";
+            }
+            break;
+    }
+    // compared before multiplying, so it can't wrap (a 32-bit size_t too), and
+    // within what a vector may hold, so a view too large is MemoryError
+    if (static_cast<std::uint64_t>(layout.count) >
+        static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) / static_cast<std::uint64_t>(stride)) {
+        return "its count * byteStride bytes are more than any memory holds";
+    }
+    return nullptr;
+}
 
 const char* trimkit::meshopt_decode_view(const std::uint8_t* buffer, std::size_t size, const MeshoptLayout& layout,
                                          std::uint8_t* view) noexcept {
@@ -126,16 +188,11 @@ const char* trimkit::meshopt_decode_view(const std::uint8_t* buffer, std::size_t
     return nullptr;
 }
 
-std::string trimkit::meshopt_encode_view(const std::uint8_t* view, std::size_t count, std::size_t stride,
-                                         MeshoptMode mode, std::vector<std::uint8_t>* encoded) {
-    // in 64 bits, whatever a size_t is
-    const MeshoptLayout layout{static_cast<std::int64_t>(std::min<std::uint64_t>(count, INT64_MAX)),
-                               static_cast<std::int64_t>(std::min<std::uint64_t>(stride, INT64_MAX)),
-                               static_cast<std::int64_t>(mode), static_cast<std::int64_t>(MeshoptFilter::NONE)};
-    encoded->clear();
-    if (const char* refusal = meshopt_layout_refusal(layout)) {
-        return refusal;
-    }
+const char* trimkit::meshopt_encode_view(const std::uint8_t* view, const MeshoptLayout& layout,
+                                         std::vector<std::uint8_t>* encoded) {
+    const auto count = static_cast<std::size_t>(layout.count);
+    const auto stride = static_cast<std::size_t>(layout.stride);
+    const auto mode = static_cast<MeshoptMode>(layout.mode);
     if (mode == MeshoptMode::ATTRIBUTES) {
         encoded->resize(meshopt_encodeVertexBufferBound(count, stride));
         // the level is ignored at version 0, and the version is passed here,
@@ -145,7 +202,7 @@ std::string trimkit::meshopt_encode_view(const std::uint8_t* view, std::size_t c
         if (encoded->empty()) {
             throw std::runtime_error("meshoptimizer's encoder wrote past its own bound");
         }
-        return "";
+        return nullptr;
     }
     // the index encoders take uint32, and a view of bytes is only 1-aligned
     std::vector<std::uint32_t> indices(count);
@@ -187,5 +244,5 @@ std::string trimkit::meshopt_encode_view(const std::uint8_t* view, std::size_t c
     if (encoded->empty()) {
         throw std::runtime_error("meshoptimizer's encoder wrote past its own bound");
     }
-    return "";
+    return nullptr;
 }

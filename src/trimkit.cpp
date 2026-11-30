@@ -1194,7 +1194,8 @@ Examples
 //
 // glTF's `KHR_draco_mesh_compression`, draco run only in its WebAssembly guest
 // (src/sandbox/), each item in a fresh instance, and
-// `EXT_meshopt_compression`, meshoptimizer's codecs run natively
+// `EXT_meshopt_compression` (and `KHR_meshopt_compression`, which adds the
+// COLOR filter and vertex codec version 1 to decode), meshoptimizer's codecs run natively
 // (meshoptimizer.cpp). Each call runs all its items at once on the pool,
 // whose answers are their own, and the lowest item that failed is the one
 // raised.
@@ -1238,8 +1239,8 @@ constexpr EnumMember MESHOPT_FILTER_NAMES[] = {
     {"NONE", "The bytes as the codec decodes them."},
     {"OCTAHEDRAL", "Unit vectors as signed normalized 8 or 16 bit xyzw: a byteStride of 4 or 8."},
     {"QUATERNION", "Unit quaternions as signed normalized 16 bit xyzw: a byteStride of 8."},
-    {"EXPONENTIAL", "float32 values from a shared exponent and a 24 bit mantissa: any byteStride."},
-    {"COLOR", "RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8."}};
+    {"EXPONENTIAL", "float32 values from an exponent and a 24 bit mantissa: a byteStride that is a multiple of 4."},
+    {"COLOR", "RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8 (KHR_meshopt_compression)."}};
 static_assert(std::size(MESHOPT_FILTER_NAMES) == trimkit::MESHOPT_FILTERS);
 
 // draco and meshopt read and write their formats by copying raw bytes, with
@@ -1260,34 +1261,61 @@ void refuse_big_endian(const char* format) {
 
 // `run(i)` for each of `count` items on the pool, each item's failure its own:
 // afterwards the lowest item that failed is raised, named as `name[i]`, as a
-// call of that item alone would raise it
+// call of that item alone would raise it. An item that ran out of memory
+// beside the others runs again alone, in order, so whether a batch fits
+// never depends on how many items ran at once
 template <typename Run>
 void each_item(const char* name, std::size_t count, const Run& run) {
-    std::vector<std::exception_ptr> failed(count);
+    struct ItemFailure {
+        std::exception_ptr error;
+        bool out_of_memory = false;
+    };
+    std::vector<ItemFailure> failed(count);
+    std::size_t first = 0;
     trimkit::with_pool([&](const trimkit::parallel::Stop& stop) {
         trimkit::in_parallel(
             count,
             [&](std::size_t begin, std::size_t end) {
                 for (std::size_t i = begin; i < end; i++) {
-                    const std::string item = std::string(name) + "[" + std::to_string(i) + "]";
                     try {
                         run(i);
                     } catch (const std::bad_alloc&) {
-                        failed[i] = std::current_exception();
-                    } catch (const std::invalid_argument& error) {
-                        // "buffers[2] can't be decoded: ...", from "can't be decoded: ..."
-                        failed[i] = std::make_exception_ptr(std::invalid_argument(item + " " + error.what()));
-                    } catch (const std::runtime_error& error) {
-                        failed[i] = std::make_exception_ptr(std::runtime_error(item + ": " + error.what()));
+                        failed[i] = {std::current_exception(), true};
+                    } catch (...) {
+                        failed[i] = {std::current_exception(), false};
                     }
                 }
             },
             stop);
-    });
-    for (const std::exception_ptr& failure : failed) {
-        if (failure) {
-            std::rethrow_exception(failure);
+        for (; first < count; first++) {
+            if (!failed[first].out_of_memory) {
+                if (failed[first].error) {
+                    break;
+                }
+                continue;
+            }
+            if (trimkit::stopped(stop)) {
+                throw trimkit::Stopped{};
+            }
+            try {
+                run(first);
+            } catch (...) {
+                failed[first].error = std::current_exception();
+                break;
+            }
         }
+    });
+    if (first == count) {
+        return;
+    }
+    // "buffers[2] can't be decoded: ...", from "can't be decoded: ..."
+    const std::string item = std::string(name) + "[" + std::to_string(first) + "]";
+    try {
+        std::rethrow_exception(failed[first].error);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(item + " " + error.what());
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error(item + ": " + error.what());
     }
 }
 
@@ -1325,8 +1353,15 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
         trimkit::refuse("draco can't encode a primitive without vertices");
     }
     const std::vector<std::uint32_t> triangles = trimkit::read_indices<std::uint32_t>(faces_argument, "faces", count);
-    const std::vector<std::int64_t> kinds(kind_numbers.data(), kind_numbers.data() + kind_numbers.shape(0));
-    // what the guest refuses too: only here can a negative one mean "none"
+    if (kind_numbers.shape(0) != inputs.size()) {
+        trimkit::refuse("kinds must have one entry per attribute");
+    }
+    for (std::size_t i = 0; i < inputs.size(); i++) {
+        if (!trimkit::indexes(kind_numbers.data()[i], trimkit::DRACO_KINDS)) {
+            trimkit::refuse("kinds[" + std::to_string(i) + "] is not a DracoKind");
+        }
+        inputs[i].kind = static_cast<std::uint8_t>(kind_numbers.data()[i]);
+    }
     if (bits_argument && (*bits_argument < 0 || *bits_argument > trimkit::DRACO_MOST_QUANTIZATION_BITS)) {
         trimkit::refuse("quantization_bits must be from 0, lossless, to " +
                         std::to_string(trimkit::DRACO_MOST_QUANTIZATION_BITS));
@@ -1335,8 +1370,8 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
     std::string refusal;
     {
         const trimkit::GilReleased release;
-        trimkit::sandbox_draco_encode(triangles, count, inputs, kinds,
-                                      bits_argument ? std::int64_t{*bits_argument} : -1, &encoded, &refusal);
+        trimkit::sandbox_draco_encode(triangles, count, inputs, bits_argument ? std::int64_t{*bits_argument} : -1,
+                                      &encoded, &refusal);
     }
     if (!refusal.empty()) {
         trimkit::refuse(refusal);
@@ -1418,21 +1453,18 @@ nb::typed<nb::list, nb::bytes> meshopt_encode(const trimkit::ByteRows& views_arg
                         std::to_string(views.size()) + " views");
     }
     // every view checked before any is encoded, the lowest first
+    std::vector<trimkit::MeshoptLayout> layouts(views.size());
     for (std::size_t i = 0; i < views.size(); i++) {
-        const trimkit::MeshoptLayout layout{static_cast<std::int64_t>(views[i].shape(0)),
-                                            static_cast<std::int64_t>(views[i].shape(1)), modes.data()[i],
-                                            static_cast<std::int64_t>(trimkit::MeshoptFilter::NONE)};
-        if (const char* refusal = trimkit::meshopt_layout_refusal(layout)) {
+        layouts[i] = {static_cast<std::int64_t>(views[i].shape(0)), static_cast<std::int64_t>(views[i].shape(1)),
+                      modes.data()[i], static_cast<std::int64_t>(trimkit::MeshoptFilter::NONE)};
+        if (const char* refusal = trimkit::meshopt_layout_refusal(layouts[i])) {
             trimkit::refuse("views[" + std::to_string(i) + "] can't be encoded: " + refusal);
         }
     }
     std::vector<std::vector<std::uint8_t>> encoded(views.size());
     each_item("views", views.size(), [&](std::size_t i) {
-        const std::string refusal =
-            trimkit::meshopt_encode_view(views[i].data(), views[i].shape(0), views[i].shape(1),
-                                         static_cast<trimkit::MeshoptMode>(modes.data()[i]), &encoded[i]);
-        if (!refusal.empty()) {
-            trimkit::refuse("can't be encoded: " + refusal);
+        if (const char* refusal = trimkit::meshopt_encode_view(views[i].data(), layouts[i], &encoded[i])) {
+            trimkit::refuse(std::string("can't be encoded: ") + refusal);
         }
     });
     nb::list buffers;
@@ -1448,10 +1480,11 @@ static void bind_compression(nb::module_& m) {
     trimkit::bind_enum<DracoKind>(m, "DracoKind", "What a draco attribute holds, as `draco_encode` takes it.",
                                   DRACO_KIND_NAMES);
     trimkit::bind_enum<trimkit::MeshoptMode>(
-        m, "MeshoptMode", "How a meshopt bufferView is encoded: the extension's `mode`.", MESHOPT_MODE_NAMES);
+        m, "MeshoptMode", "How a meshopt bufferView is encoded: the extension's `mode`, by the same name.",
+        MESHOPT_MODE_NAMES);
     trimkit::bind_enum<trimkit::MeshoptFilter>(m, "MeshoptFilter",
                                                "What a meshopt bufferView's bytes are filtered by: the extension's "
-                                               "`filter`.",
+                                               "`filter`, by the same name.",
                                                MESHOPT_FILTER_NAMES);
     m.def("draco_encode", &draco_encode, nb::arg("faces"), nb::arg("attributes"), nb::arg("kinds"), nb::kw_only(),
           nb::arg("quantization_bits").none() = nb::none(),
@@ -1558,12 +1591,15 @@ views : list of (count, byteStride) uint8
 
 Notes
 -----
-Every layout is checked against the extension's rules before any bytes
-are read, and the lowest that breaks one raises ValueError. Then every
-buffer is decoded on every core by meshoptimizer's own decoders, which
-were written for untrusted files and run as normal code: the lowest
-buffer that isn't its layout's stream raises ValueError, and one that
-needs more memory than there is MemoryError.
+Reads EXT_meshopt_compression and KHR_meshopt_compression, whose COLOR
+filter and vertex codec version 1 it adds. Every layout is checked
+against the extension's rules before any bytes are read, and the lowest
+that breaks one raises ValueError. Then every buffer is decoded on every
+core by meshoptimizer's own decoders, which were written for untrusted
+files and run as normal code: the lowest buffer that isn't its layout's
+stream raises ValueError, and one that needs more memory than there is
+MemoryError. OCTAHEDRAL, QUATERNION and 8-bit COLOR may differ in the
+last unit between machines, as their SIMD code rounds differently.
 
 Examples
 --------
@@ -1586,7 +1622,9 @@ views : sequence of (count, byteStride) uint8
 modes : (n,) int64
   Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
   multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
-  bytes, and TRIANGLES a count that is a multiple of 3.
+  bytes, and TRIANGLES a count that is a multiple of 3. INDICES with a
+  jump of 2**30 or more between neighbours, which the codec can't hold,
+  raise ValueError.
 
 Returns
 -------
@@ -1612,15 +1650,16 @@ Examples
 >>> views = trimkit.exchange.meshopt_decode(buffers, layouts)
 >>> views[0].view(np.uint16).reshape(-1, 3).shape
 (2, 3))");
-    // the sandbox failing on purpose (src/sandbox/guest.cpp, SelfTest), so
-    // every wheel's tests show each failure ends as its error, on any thread
+    // the sandbox failing on purpose (src/sandbox/draco.hpp, SandboxSelfTest),
+    // so every wheel's tests show each failure ends as its error, on any thread
     m.def(
         "_sandbox_selftest",
-        [](std::uint32_t kind) {
+        [](std::uint8_t kind) {
+            refuse_big_endian("the sandbox");
             const trimkit::GilReleased release;
-            trimkit::sandbox_selftest(kind);
+            trimkit::sandbox_selftest(static_cast<trimkit::SandboxSelfTest>(kind));
         },
-        nb::arg("kind"), "Make the sandbox fail on purpose, as `kind` from 1 to 5 says: for the tests alone.");
+        nb::arg("kind"), "Make the sandbox fail on purpose, as `kind` from 1 to 7 says: for the tests alone.");
 }
 
 // -- collision -------------------------------------------------------------------

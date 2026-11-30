@@ -4,7 +4,7 @@ upstream: not reported; it is trimkit's choice, not a bug.
 
 ExpertEncoder picks the mesh encoder at run time, so the edgebreaker encoder
 and the mesh prediction schemes only it uses were linked although trimkit
-never asks for them: src/draco.cpp always sets MESH_SEQUENTIAL_ENCODING, as
+never asks for them: src/sandbox/draco.cpp always sets MESH_SEQUENTIAL_ENCODING, as
 `draco_encode` keeps vertex order and edgebreaker reorders vertices. Asking for
 edgebreaker now fails with a status instead. The edgebreaker decoder stays, as
 most exporters write it.

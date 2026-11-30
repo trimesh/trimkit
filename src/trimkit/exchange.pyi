@@ -67,7 +67,7 @@ class DracoKind(enum.IntEnum):
 
 class MeshoptMode(enum.IntEnum):
     """
-    How a meshopt bufferView is encoded: the extension's `mode`.
+    How a meshopt bufferView is encoded: the extension's `mode`, by the same name.
 
     Attributes
     ----------
@@ -92,7 +92,7 @@ class MeshoptMode(enum.IntEnum):
 
 class MeshoptFilter(enum.IntEnum):
     """
-    What a meshopt bufferView's bytes are filtered by: the extension's `filter`.
+    What a meshopt bufferView's bytes are filtered by: the extension's `filter`, by the same name.
 
     Attributes
     ----------
@@ -103,9 +103,9 @@ class MeshoptFilter(enum.IntEnum):
     QUATERNION
       Unit quaternions as signed normalized 16 bit xyzw: a byteStride of 8.
     EXPONENTIAL
-      float32 values from a shared exponent and a 24 bit mantissa: any byteStride.
+      float32 values from an exponent and a 24 bit mantissa: a byteStride that is a multiple of 4.
     COLOR
-      RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8.
+      RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8 (KHR_meshopt_compression).
     """
 
     NONE = 0
@@ -121,12 +121,12 @@ class MeshoptFilter(enum.IntEnum):
 
     EXPONENTIAL = 3
     """
-    float32 values from a shared exponent and a 24 bit mantissa: any byteStride.
+    float32 values from an exponent and a 24 bit mantissa: a byteStride that is a multiple of 4.
     """
 
     COLOR = 4
     """
-    RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8.
+    RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8 (KHR_meshopt_compression).
     """
 
 def draco_encode(faces: Annotated[NDArray[numpy.int64], dict(shape=(None, 3), order='C', device='cpu', writable=False)], attributes: Sequence[NDArray], kinds: Annotated[NDArray[numpy.int64], dict(shape=(None,), order='C', device='cpu', writable=False)], *, quantization_bits: int | numpy.integer | None = None) -> bytes:
@@ -175,7 +175,7 @@ def draco_encode(faces: Annotated[NDArray[numpy.int64], dict(shape=(None, 3), or
     'bytes'
     """
 
-def draco_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]]) -> list[tuple[NDArray[numpy.int64], dict[int, NDArray]]]:
+def draco_decode(buffers: Sequence[bytes | memoryview | Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]]) -> list[tuple[NDArray[numpy.int64], dict[int, NDArray]]]:
     """
     Decompress glTF draco buffers, every one at once.
 
@@ -219,7 +219,7 @@ def draco_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(N
     ([[0, 1, 2]], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     """
 
-def meshopt_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]], layouts: Annotated[NDArray[numpy.int64], dict(shape=(None, 4), order='C', device='cpu', writable=False)]) -> list[NDArray[numpy.uint8]]:
+def meshopt_decode(buffers: Sequence[bytes | memoryview | Annotated[NDArray[numpy.uint8], dict(shape=(None,), order='C', device='cpu', writable=False)]], layouts: Annotated[NDArray[numpy.int64], dict(shape=(None, 4), order='C', device='cpu', writable=False)]) -> list[NDArray[numpy.uint8]]:
     """
     Decompress glTF meshopt bufferViews, every one at once.
 
@@ -240,12 +240,15 @@ def meshopt_decode(buffers: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=
 
     Notes
     -----
-    Every layout is checked against the extension's rules before any bytes
-    are read, and the lowest that breaks one raises ValueError. Then every
-    buffer is decoded on every core by meshoptimizer's own decoders, which
-    were written for untrusted files and run as normal code: the lowest
-    buffer that isn't its layout's stream raises ValueError, and one that
-    needs more memory than there is MemoryError.
+    Reads EXT_meshopt_compression and KHR_meshopt_compression, whose COLOR
+    filter and vertex codec version 1 it adds. Every layout is checked
+    against the extension's rules before any bytes are read, and the lowest
+    that breaks one raises ValueError. Then every buffer is decoded on every
+    core by meshoptimizer's own decoders, which were written for untrusted
+    files and run as normal code: the lowest buffer that isn't its layout's
+    stream raises ValueError, and one that needs more memory than there is
+    MemoryError. OCTAHEDRAL, QUATERNION and 8-bit COLOR may differ in the
+    last unit between machines, as their SIMD code rounds differently.
 
     Examples
     --------
@@ -271,7 +274,9 @@ def meshopt_encode(views: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(N
     modes : (n,) int64
       Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
       multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
-      bytes, and TRIANGLES a count that is a multiple of 3.
+      bytes, and TRIANGLES a count that is a multiple of 3. INDICES with a
+      jump of 2**30 or more between neighbours, which the codec can't hold,
+      raise ValueError.
 
     Returns
     -------

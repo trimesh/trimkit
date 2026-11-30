@@ -1,7 +1,7 @@
 // draco.cpp: glTF `KHR_draco_mesh_compression` with google/draco, inside the
-// sandbox (sandbox.hpp, draco.hpp), never in the module, and natively only for
-// the fuzzers. Built without exceptions, so it refuses by saying why, never by
-// throwing.
+// sandbox's guest (draco.hpp; its entry points are guest.cpp's), never in the
+// module, and natively only for the fuzzers. Built without exceptions, so it
+// refuses by saying why, never by throwing.
 //
 // Both directions speak the extension's own vocabulary: attributes are passed
 // in order with a kind for each, and identified in the buffer by the draco
@@ -78,31 +78,12 @@ bool range_fits(const void* data, std::size_t size) {
     return std::int64_t{*highest} - std::int64_t{*lowest} <= MOST_INTEGER_RANGE;
 }
 
-// each byte 0 or 1, which numpy reads as a bool: draco's bool bytes come
-// from the buffer, and any other value is undefined as one
-void as_bools(std::vector<std::uint8_t>* values) {
-    std::transform(values->begin(), values->end(), values->begin(),
-                   [](std::uint8_t value) { return static_cast<std::uint8_t>(value != 0 ? 1 : 0); });
-}
-
 }  // namespace
 
 std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size_t index_count, std::size_t count,
-                                       const std::vector<DracoAttributeInput>& attributes,
-                                       const std::vector<std::int64_t>& kinds, std::int64_t bits,
+                                       const std::vector<DracoAttributeInput>& attributes, std::int64_t bits,
                                        std::vector<char>* encoded) {
     encoded->clear();
-    if (bits > DRACO_MOST_QUANTIZATION_BITS) {
-        return "quantization_bits must be from 0, lossless, to " + std::to_string(DRACO_MOST_QUANTIZATION_BITS);
-    }
-    if (kinds.size() != attributes.size()) {
-        return "kinds must have one entry per attribute";
-    }
-    for (std::size_t i = 0; i < kinds.size(); i++) {
-        if (!indexes(kinds[i], DRACO_KINDS)) {
-            return "kinds[" + std::to_string(i) + "] is not a DracoKind";
-        }
-    }
     const std::size_t face_count = index_count / 3;
     draco::Mesh mesh;
     mesh.set_num_points(static_cast<std::uint32_t>(count));
@@ -117,7 +98,7 @@ std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size
     for (std::size_t i = 0; i < attributes.size(); i++) {
         const DracoAttributeInput& a = attributes[i];
         const draco::DataType type = DATA_TYPES[static_cast<std::size_t>(a.component)];
-        const draco::GeometryAttribute::Type kind = KIND_TYPES[static_cast<std::size_t>(kinds[i])];
+        const draco::GeometryAttribute::Type kind = KIND_TYPES[a.kind];
         const std::size_t values = count * a.components;
         if ((type == draco::DT_INT32 && !range_fits<std::int32_t>(a.data, values)) ||
             (type == draco::DT_UINT32 && !range_fits<std::uint32_t>(a.data, values))) {
@@ -225,12 +206,6 @@ void trimkit::draco_decode_mesh(const std::uint8_t* buffer, std::size_t size, Dr
         const draco::PointAttribute* a = mesh->attribute(static_cast<std::int32_t>(w));
         DracoAttributeOutput& out = decoded->attributes[w];
         out.unique_id = a->unique_id();
-        for (std::size_t v = 0; v < w; v++) {
-            if (decoded->attributes[v].unique_id == out.unique_id) {
-                decoded->refusal = "the buffer has two draco attributes of id " + std::to_string(out.unique_id);
-                return;
-            }
-        }
         const draco::DataType* type = std::find(std::begin(DATA_TYPES), std::end(DATA_TYPES), a->data_type());
         if (type == std::end(DATA_TYPES)) {
             decoded->refusal = "draco attribute " + std::to_string(out.unique_id) + " has no type draco names";
@@ -248,68 +223,32 @@ void trimkit::draco_decode_mesh(const std::uint8_t* buffer, std::size_t size, Dr
         }
         // a bool is one byte that numpy reads as 0 or 1, and these are the buffer's
         if (out.component == DracoComponent::BOOL) {
-            as_bools(&out.values);
+            draco_as_bools(&out.values);
         }
+    }
+    if (draco_ids_repeat(decoded->attributes)) {
+        decoded->refusal = "the buffer has two draco attributes of one id";
     }
 }
 
 // -- The reply: what the guest sends the host (draco.hpp) ---------------------
 
-void trimkit::draco_write_reply(const ReplySink& sink, const DracoDecoded& decoded) {
+void trimkit::draco_write_reply(ReplyWriter* reply, const DracoDecoded& decoded) {
     if (!decoded.refusal.empty()) {
-        sink.put(ReplyStatus::REFUSED);
-        write_reply_message(sink, decoded.refusal);
+        reply->refusal(decoded.refusal);
         return;
     }
-    sink.put(ReplyStatus::DECODED);
-    sink.put(std::uint64_t{decoded.points});
-    sink.put(std::uint64_t{decoded.faces.size() / 3});
-    sink.put(static_cast<std::uint32_t>(decoded.attributes.size()));
+    reply->put(std::uint16_t{0});
+    reply->put(std::uint64_t{decoded.points});
+    reply->put(std::uint64_t{decoded.faces.size() / 3});
+    reply->put(static_cast<std::uint32_t>(decoded.attributes.size()));
     for (const DracoAttributeOutput& a : decoded.attributes) {
-        sink.put(a.unique_id);
-        sink.put(static_cast<std::uint8_t>(a.component));
-        sink.put(static_cast<std::uint8_t>(a.components));
+        reply->put(a.unique_id);
+        reply->put(static_cast<std::uint8_t>(a.component));
+        reply->put(static_cast<std::uint8_t>(a.components));
     }
-    sink.write(sink.context, decoded.faces.data(), decoded.faces.size() * sizeof(std::int64_t));
+    reply->write(decoded.faces.data(), decoded.faces.size() * sizeof(std::int64_t));
     for (const DracoAttributeOutput& a : decoded.attributes) {
-        sink.write(sink.context, a.values.data(), a.values.size());
+        reply->write(a.values.data(), a.values.size());
     }
 }
-
-#if defined(__wasm__)
-
-// -- The entry points the host calls (sandbox.cpp) ----------------------------
-
-TRIMKIT_SANDBOX_EXPORT(draco_decode) std::size_t sandbox_draco_decode(const std::uint8_t* data, std::size_t size) {
-    trimkit::DracoDecoded decoded;
-    trimkit::draco_decode_mesh(data, size, &decoded);
-    return trimkit::reply_with([&](const trimkit::ReplySink& sink) { trimkit::draco_write_reply(sink, decoded); });
-}
-
-TRIMKIT_SANDBOX_EXPORT(draco_encode)
-std::size_t sandbox_draco_encode(const std::uint32_t* triangles, std::size_t index_count, std::size_t points,
-                                 const trimkit::DracoGuestAttribute* attributes, std::size_t attribute_count,
-                                 std::int64_t bits) {
-    std::vector<trimkit::DracoAttributeInput> inputs(attribute_count);
-    std::vector<std::int64_t> kinds(attribute_count);
-    std::string refusal;
-    for (std::size_t i = 0; i < attribute_count && refusal.empty(); i++) {
-        const trimkit::DracoGuestAttribute& a = attributes[i];
-        // a component past the table is the host's bug, refused all the same
-        if (a.component >= trimkit::DRACO_COMPONENTS) {
-            refusal = "an attribute of no draco type";
-        }
-        inputs[i] = {reinterpret_cast<const void*>(static_cast<std::uintptr_t>(a.data)),
-                     static_cast<trimkit::DracoComponent>(a.component), a.components};
-        kinds[i] = a.kind;
-    }
-    std::vector<char> encoded;
-    if (refusal.empty()) {
-        refusal = trimkit::draco_encode_mesh(triangles, index_count, points, inputs, kinds, bits, &encoded);
-    }
-    return trimkit::reply_with([&](const trimkit::ReplySink& sink) {
-        trimkit::write_encoded_reply(sink, refusal, encoded.data(), encoded.size());
-    });
-}
-
-#endif

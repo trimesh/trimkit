@@ -51,12 +51,10 @@ def indices(data: atheris.FuzzedDataProvider, count: int) -> np.ndarray:
 
 
 def check(result) -> None:
-    # every array, however deeply nested, is fresh: writable and C-contiguous
-    if isinstance(result, (tuple, list)):
-        for item in result:
-            check(item)
-    elif isinstance(result, np.ndarray):
-        assert result.flags.writeable and result.flags.c_contiguous
+    # every array, however deeply nested, dicts' too, is fresh: writable and C-contiguous
+    for leaf in helpers.leaves(result):
+        if isinstance(leaf, np.ndarray):
+            assert leaf.flags.writeable and leaf.flags.c_contiguous
 
 
 def case_triangulate(data: atheris.FuzzedDataProvider):
@@ -391,7 +389,8 @@ def one(data: atheris.FuzzedDataProvider) -> None:
 
 def test_one_input(raw: bytes) -> None:
     data = atheris.FuzzedDataProvider(raw)
-    # refusing bad input with an exception is the correct outcome
+    # refusing bad input with an exception is the correct outcome. RuntimeError
+    # is not: a trap in the sandbox's guest is a draco bug to patch
     with contextlib.suppress(ValueError, TypeError, MemoryError):
         one(data)
 
