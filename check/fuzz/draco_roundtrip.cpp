@@ -1,5 +1,5 @@
 // Property: any mesh built from the fuzz input encodes as
-// `trimkit.exchange.draco_encode` does (src/draco.cpp, sequential, so the
+// `trimkit.exchange.draco_encode` does (src/sandbox/draco.cpp, sequential, so the
 // order is kept) and decodes back with exactly the same faces, positions
 // within one quantization step, and integers of any range draco can hold
 // exactly. A range it can't hold is refused, never written wrong.
@@ -44,12 +44,11 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     integer[0] = lowest;
     integer[1] = highest;
     const std::vector<trimkit::DracoAttributeInput> attributes = {
-        {position.data(), trimkit::DracoComponent::FLOAT32, 3}, {integer.data(), trimkit::DracoComponent::INT32, 1}};
-    const std::vector<std::int64_t> kinds = {0, 4};  // POSITION, GENERIC
+        // POSITION and GENERIC
+        {position.data(), trimkit::DracoComponent::FLOAT32, 3, 0},
+        {integer.data(), trimkit::DracoComponent::INT32, 1, 4}};
     std::vector<char> encoded;
-    try {
-        encoded = trimkit::draco_encode_mesh(triangles, points, attributes, kinds, bits);
-    } catch (const std::invalid_argument&) {
+    if (!trimkit::draco_encode_mesh(triangles.data(), triangles.size(), points, attributes, bits, &encoded).empty()) {
         if (!too_wide) {
             __builtin_trap();
         }
@@ -58,16 +57,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (too_wide) {
         __builtin_trap();  // a range draco can't hold must be refused
     }
-    std::vector<std::int64_t> faces;
-    std::vector<trimkit::DracoAttributeOutput> decoded;
-    try {
-        trimkit::draco_decode_mesh(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(), {0, 1},
-                                   &faces, &decoded);
-    } catch (const std::invalid_argument&) {
+    trimkit::DracoDecoded read;
+    trimkit::draco_decode_mesh(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(), &read);
+    if (!read.refusal.empty()) {
         __builtin_trap();  // draco must read back what it just wrote
     }
-    if (faces.size() != triangles.size() || decoded.size() != 2 ||
-        decoded[0].values.size() != position.size() * sizeof(float) ||
+    const std::vector<std::int64_t>& faces = read.faces;
+    const std::vector<trimkit::DracoAttributeOutput>& decoded = read.attributes;
+    if (faces.size() != triangles.size() || decoded.size() != 2 || decoded[0].unique_id != 0 ||
+        decoded[1].unique_id != 1 || decoded[0].values.size() != position.size() * sizeof(float) ||
         decoded[1].values.size() != integer.size() * sizeof(std::int32_t)) {
         __builtin_trap();
     }

@@ -68,6 +68,12 @@ struct Array {
     bool is_none() const { return object.is_none(); }
 };
 
+// One byte buffer as an argument: bytes, a memoryview or an (n,) uint8 array,
+// read as one (`read_byte_items`), and shown in signatures as each
+struct ByteBufferArgument {
+    nb::handle object;
+};
+
 // Rays' origins or directions as an argument: a row of float64 or float32 per
 // ray, (n, 3), or one row for every ray, (3,). `read_rays` reads it, and the
 // signature shows them all
@@ -144,9 +150,15 @@ struct Number {
 template <typename T>
 using Out = nb::ndarray<nb::numpy, T>;
 
-// a numpy output whose dtype is only known at runtime, and a tuple of them
+// a numpy output whose dtype is only known at runtime
 using AnyOut = nb::ndarray<nb::numpy>;
-using AnyOuts = nb::typed<nb::tuple, AnyOut, nb::ellipsis>;
+// and a dict of them by number: a draco buffer's attributes by unique id
+using AnyOutsById = nb::typed<nb::dict, int, AnyOut>;
+
+// a sequence of byte buffers (`read_byte_items`), and a sequence of byte
+// rows, each (count, stride) uint8
+using ByteBuffers = nb::typed<nb::sequence, ByteBufferArgument>;
+using ByteRows = nb::typed<nb::sequence, Array<std::uint8_t, -1, -1>>;
 
 // numpy's objects kept for every call after: called once, by NB_MODULE
 inline void init_numpy();
@@ -605,6 +617,24 @@ std::vector<Mesh<Index>> read_meshes(const Meshes& meshes) {
     return read;
 }
 
+// every item of a sequence read as `read` reads an array, named `name[i]`,
+// before anything is done with any of them: bytes and memoryviews in place.
+// One item passed bare, which is itself a sequence of bytes, is TypeError
+// before anything is allocated for it
+template <nb::ssize_t... Shape, typename Sequence>
+std::vector<In<std::uint8_t, Shape...>> read_byte_items(const Sequence& items, const std::string& name) {
+    In<std::uint8_t, Shape...> bare;
+    if (nb::try_cast(items, bare, /*convert=*/false)) {
+        type_error(name +
+                   " must be a sequence of uint8 arrays, bytes or memoryviews, not one alone: wrap it in a list");
+    }
+    std::vector<In<std::uint8_t, Shape...>> read(nb::len(items));
+    for (std::size_t i = 0; i < read.size(); i++) {
+        read[i] = trimkit::read<std::uint8_t, Shape...>(items[i], name + "[" + std::to_string(i) + "]");
+    }
+    return read;
+}
+
 // An array of any numeric dtype, for inputs whose dtype is chosen at runtime:
 // C-contiguous, aligned for its own item size, and finite if floating.
 inline AnyIn read_any(nb::handle object, const std::string& name) {
@@ -892,6 +922,14 @@ struct voxels_shown {
 };
 template <>
 struct type_caster<trimkit::VoxelsArgument> : passed_through<trimkit::VoxelsArgument, voxels_shown> {};
+
+// `ByteBufferArgument` shows up as each form it reads
+struct byte_buffer_shown {
+    // NOLINTNEXTLINE(readability-identifier-naming): the name nanobind reads
+    static constexpr auto Name = const_name("bytes | memoryview | ") + make_caster<trimkit::In<std::uint8_t, -1>>::Name;
+};
+template <>
+struct type_caster<trimkit::ByteBufferArgument> : passed_through<trimkit::ByteBufferArgument, byte_buffer_shown> {};
 
 // `MeshArgument` shows up as the `Mesh` alias
 struct mesh_shown {

@@ -31,6 +31,28 @@ RUN snapshot="$(sed -n 's|^# http://snapshot.debian.org/archive/debian/\([0-9TZ]
         libvulkan1 mesa-vulkan-drivers glslang-tools \
     && rm -rf /var/lib/apt/lists/*
 
+# wasi-sdk (clang for WebAssembly) and wabt (its wasm2c), which only `guest`
+# runs: they turn the sandbox's guest (src/sandbox/sandbox.hpp) into the C in
+# src/sandbox/generated/, which git doesn't hold and every build compiles
+# without them. Each
+# release by its sha256, for the machine the image is built on
+RUN case "$(uname -m)" in \
+        x86_64) sdk=x86_64-linux; sdk_sha=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4; \
+                wabt=linux-x64; wabt_sha=84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131 ;; \
+        aarch64) sdk=arm64-linux; sdk_sha=f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971; \
+                 wabt=linux-arm64; wabt_sha=a7632c1cc66f70886441842ecf5a2ffa91a98c79e026059458451234ad013ea8 ;; \
+        *) echo "no wasi-sdk or wabt release for $(uname -m)"; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/sdk.tar.gz \
+        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-$sdk.tar.gz" \
+    && curl -fsSL -o /tmp/wabt.tar.gz \
+        "https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-$wabt.tar.gz" \
+    && printf '%s  %s\n' "$sdk_sha" /tmp/sdk.tar.gz "$wabt_sha" /tmp/wabt.tar.gz | sha256sum -c \
+    && mkdir -p /opt/wasi-sdk /opt/wabt \
+    && tar -xzf /tmp/sdk.tar.gz -C /opt/wasi-sdk --strip-components=1 \
+    && tar -xzf /tmp/wabt.tar.gz -C /opt/wabt --strip-components=1 \
+    && rm /tmp/sdk.tar.gz /tmp/wabt.tar.gz
+
 COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490 \
     /uv /uvx /usr/local/bin/
 

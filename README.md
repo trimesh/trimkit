@@ -149,8 +149,12 @@ Everything below this line is LLM output.
 | `__version__` | This package's version.<br>`isinstance(trimkit.__version__, str)` |
 | `Mesh` | A triangle mesh as the scenes take it and `decompose` returns it: a (vertices, faces) pair of (n, 3) float64 vertices and (m, 3) int64 triangle indices into them, given as a tuple, list or any sequence of two.<br>`mesh: trimkit.Mesh = (np.zeros((3, 3)), np.array([[0, 1, 2]], dtype=np.int64))` |
 | `exchange.DracoKind` | What a draco attribute holds, as `draco_encode` takes it.<br>`POSITION, NORMAL, TEXCOORD, COLOR, GENERIC` |
+| `exchange.MeshoptMode` | How a meshopt bufferView is encoded: the extension's `mode`, by the same name.<br>`ATTRIBUTES, TRIANGLES, INDICES` |
+| `exchange.MeshoptFilter` | What a meshopt bufferView's bytes are filtered by: the extension's `filter`, by the same name.<br>`NONE, OCTAHEDRAL, QUATERNION, EXPONENTIAL, COLOR` |
 | `exchange.draco_encode` | Compress a glTF triangle primitive, keeping vertex order.<br>`buffer = trimkit.exchange.draco_encode(faces, [vertices.astype(np.float32)], kinds)` |
-| `exchange.draco_decode` | Decompress a glTF draco buffer, decoding it once.<br>`faces, attributes = trimkit.exchange.draco_decode(buffer, np.array([0], dtype=np.int64))` |
+| `exchange.draco_decode` | Decompress glTF draco buffers, every one at once.<br>`meshes = trimkit.exchange.draco_decode([buffer])` |
+| `exchange.meshopt_decode` | Decompress glTF meshopt bufferViews, every one at once.<br>`views = trimkit.exchange.meshopt_decode([buffer], layouts)` |
+| `exchange.meshopt_encode` | Compress glTF bufferViews with meshopt, every one at once.<br>`buffers = trimkit.exchange.meshopt_encode([indices], np.array([mode], dtype=np.int64))` |
 | `exchange.SvgKind` | What drew an SvgSegment, its `kind` field.<br>`LINE, QUADRATIC, CUBIC, ARC, CONIC` |
 | `exchange.svg_parse` | Parse SVG path data into vertices and one record per segment.<br>`vertices, segments = trimkit.exchange.svg_parse("M 0 0 L 1 1")` |
 | `exchange.svg_string` | Write vertices and segments back as SVG path data, the inverse of `svg_parse`.<br>`path = trimkit.exchange.svg_string(*trimkit.exchange.svg_parse("M 0 0 L 1 1 Z"))` |
@@ -208,9 +212,39 @@ How it does, on 8 cores, against a plain loop and the best of three pools writte
 
 A tiny call wakes no helper thread, which is why it costs about what the plain loop costs. The bench runs 144 cells like these, with one caller and with four, alone and beside a busy neighbour. It fails a cell where the pool takes 10% longer than the best hand-written pool (plus 20 µs and one costliest item), or 25% more CPU (plus 50 µs), in each of three tries.
 
-The pool is used by big batches in `RayScene`, `Boxes` and `CollisionScene` queries, and by the heavy inner steps of `decompose` and `parametrize`. Everything else runs on the calling thread, and no vendored library starts threads of its own.
+The pool is used by big batches in `RayScene`, `Boxes` and `CollisionScene` queries, by the heavy inner steps of `decompose` and `parametrize`, and by the lists of buffers the glTF compression calls take. Everything else runs on the calling thread, and no vendored library starts threads of its own.
 
 The pool only uses cores the process is allowed to use, and it respects a Linux container's CPU limit. Helper threads exit after 10 seconds with no work. If you fork within those 10 seconds, CPython prints its warning about forking a process that has threads.
+
+### Compressed glTF
+
+glTF is a file format for 3D scenes. Two of its extensions compress meshes: `KHR_draco_mesh_compression` (draco) and `EXT_meshopt_compression` (meshopt; its successor `KHR_meshopt_compression` decodes too). `trimkit.exchange` encodes and decodes both. Each decode takes a list of buffers and decodes all of them at once, on every core, so one call per file is the fast way to use it.
+
+Draco runs in trimkit's sandbox (see the next section). Meshopt runs as normal code. Its decoders are small, and its header says they are ["safe to use for untrusted input"](https://github.com/zeux/meshoptimizer/blob/master/src/meshoptimizer.h). They are fuzzed by their author and by [OSS-Fuzz](https://github.com/google/oss-fuzz/blob/master/projects/meshoptimizer/project.yaml). trimkit also checks each buffer's layout against the extension's rules before any bytes are read. In the sandbox meshopt ran 2.5 to 8 times slower, which bought little.
+
+Measured on one core: a 100k-face draco mesh encodes in 7.3 ms and decodes in 4.2 ms, and 200 tiny draco buffers decode in one call in 7.6 ms. That is about the same speed as native draco, up to 1.5 times slower. A million 16-byte vertices decode with meshopt in 4 ms and encode in 28 ms. Only draco's bitstream 2.2, the one glTF uses, decodes: older draco streams are refused.
+
+### Sandbox
+
+Some C++ libraries read bytes from files written by strangers, and aren't safe to run on them as normal code. trimkit runs those inside a sandbox in Python's own process. So far draco is the only one.
+
+Draco is the mesh compression the glTF standard adopted, and Google wrote both the library and the standard's extension for it. Four of the [extension's](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_draco_mesh_compression) five listed contributors are from Google. The extension doesn't describe the format itself; it points to Draco's own [bitstream spec](https://google.github.io/draco/spec/), a draft one Google engineer wrote in 2017 that hasn't changed since 2020. In practice, that one library defines the format, and every glTF tool that reads draco files runs it.
+
+The library has a long record of memory bugs in the code that reads files. Google's fuzzer, OSS-Fuzz, has [filed at least 79 bug reports](https://github.com/google/draco/issues?q=%22OSS-Fuzz+issue%22+in%3Atitle) against it, and its [public advisories](https://osv.dev/list?q=draco&ecosystem=OSS-Fuzz) list heap and stack buffer overflows and use-after-free bugs in the decoder. Crash reports from 2025 and 2026 are still open, such as [#1102](https://github.com/google/draco/issues/1102), [#1105](https://github.com/google/draco/issues/1105), and [#1169](https://github.com/google/draco/issues/1169), where a tiny file makes it ask for a huge amount of memory. In our own tests its encoder crashed on a mesh of six vertices. None of these has a CVE number, and draco works fine on the files most people make. Web pages already treat it with care: three.js, the most used 3D library on the web, runs draco as WebAssembly in [separate Web Workers](https://github.com/mrdoob/three.js/blob/dev/examples/jsm/loaders/DRACOLoader.js).
+
+trimkit does something similar. Sandboxed code is compiled to WebAssembly, then back to C with a tool called wasm2c, the way Firefox runs its riskier libraries. The C is built into trimkit like any other code, but it can only do what WebAssembly allows:
+
+| sandboxed code | so it can't |
+|---|---|
+| can only read and write one block of memory, its own, and every access is checked | read or change anything of Python's |
+| can only call the seven functions trimkit hands it, which all fail, and one that reports running out of memory | open files, use the network, start programs, or read the clock |
+| gets a fresh copy of that memory for every call, which costs about 40 microseconds | carry anything from one buffer to the next |
+
+trimkit then checks every byte of the answer as if an attacker wrote it. If a bad file crashes draco or takes it over, the call raises `RuntimeError` and Python keeps running. A call that needs more memory than there is raises `MemoryError`. The sandbox addresses 32 bits, so one call can use at most 4 GB (less one 64 KB page). It starts at about 1 MB and grows only as the library asks. It keeps its own copy of each input and its answer, so a very large mesh needs more free memory than it would natively. The tests make the sandbox fail on purpose in each of these ways (`check/verify/sandbox.cpp`), plant bugs in the code that handles each one, and must catch every bug.
+
+Everything lives in `src/sandbox/`, and `draco.hpp` explains how it works. The C that wasm2c writes is about 7 MB, so git doesn't keep it. The build makes it inside its Docker container (`uv run scripts guest`) whenever the sandboxed code changes, and the sdist includes it, so installing from the sdist needs no WebAssembly tools.
+
+An earlier version ran draco in a separate locked-down program instead. That needed a different lock-down on every system, cost about 1 ms a call to start, and failed wherever a host blocks starting programs. The sandbox works the same everywhere Python runs.
 
 ### GPU rays
 
@@ -354,6 +388,7 @@ uv run scripts model       # the thread pool's design as a model (TLA+), and rea
 uv run scripts update      # every upstream and dependency to its newest
 uv run scripts format      # our C++, as scripts/clang-format.yaml says
 uv run scripts generate    # regenerate the shaders' SPIR-V, the stubs, this README's generated block and check/tests/golden.json
+uv run scripts guest       # the sandbox's guest as C in src/sandbox/generated/ (every other command builds it first when it changed)
 uv run scripts wheel       # this platform's release wheels
 uv run scripts distro      # Debian and Fedora packaging (--run: build, test and lint them; --machine i686 or s390x)
 ```

@@ -14,7 +14,10 @@
 //
 #include "draco/compression/expert_encode.h"
 
-#include <iostream>
+//// TRIMKIT PATCH: perf.no-iostream
+// <iostream> was here, unused: it starts cout and every locale facet in
+// each process that links this, and a static link carries ~400 KB of them
+//// TRIMKIT END PATCH
 #include <memory>
 #include <ostream>
 #include <string>
@@ -136,11 +139,14 @@ Status ExpertEncoder::EncodeMeshToBuffer(const Mesh& m,
       encoding_method = MESH_EDGEBREAKER_ENCODING;
     }
   }
+  //// TRIMKIT PATCH: perf.no-edgebreaker-encoder
+  // trimkit encodes sequentially, keeping vertex order: the edgebreaker
+  // encoder, never chosen, isn't linked (its decoder is)
   if (encoding_method == MESH_EDGEBREAKER_ENCODING) {
-    encoder = std::unique_ptr<MeshEncoder>(new MeshEdgebreakerEncoder());
-  } else {
-    encoder = std::unique_ptr<MeshEncoder>(new MeshSequentialEncoder());
+    return Status(Status::DRACO_ERROR, "edgebreaker encoding is not built");
   }
+  encoder = std::unique_ptr<MeshEncoder>(new MeshSequentialEncoder());
+  //// TRIMKIT END PATCH
   encoder->SetMesh(m);
 
   DRACO_RETURN_IF_ERROR(encoder->Encode(options(), out_buffer));

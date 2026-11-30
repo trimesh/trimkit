@@ -329,6 +329,72 @@ def idle_exit_seconds() -> float:
     return int(milliseconds.replace("'", "")) / 1000
 
 
+# A wake that leaves workers asleep, then their idle exit, in a fresh
+# interpreter. A big call fills the pool, and once every worker sleeps a
+# call of three slow items wakes exactly one: its caller runs the first and
+# takes the second, so the third is all a helper can take. The rest sleep
+# through the wake's bump, and each must exit at its timeout starting
+# nothing (an exit that saw the wake moved once started its replacement,
+# which stays an idle period more). So once every one of them has exited,
+# no pool thread is left
+_IDLE_EXIT = """
+import os, sys, time
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+from helpers import cpus_allowed, pool_threads
+import trimkit
+
+idle = float(sys.argv[2])
+points = np.random.default_rng(0).normal(size=(100_000, 3))
+tree = trimkit.Boxes(np.hstack([points, points]))
+
+
+def asleep(thread):
+    # its state in /proc, after the name: S while it sleeps on the wake
+    try:
+        with open(f"/proc/self/task/{thread}/stat") as stat:
+            return stat.read().rpartition(")")[2].split()[0] == "S"
+    except OSError:
+        return False
+
+
+tree.nearest(np.hstack([points, points]))
+# a full pool can start no thread until one exits, so these are all there are
+last = time.monotonic()
+while True:
+    workers = pool_threads()
+    if len(workers) == cpus_allowed() - 1 and all(asleep(thread) for thread in workers):
+        break
+    assert time.monotonic() - last < idle / 2, f"the big call left {len(workers)} workers, not all asleep"
+    time.sleep(0.001)
+tree.nearest(np.hstack([points[:3], points[:3]]), maximum_hits=len(tree))
+last = time.monotonic()
+while any(os.path.exists(f"/proc/self/task/{thread}") for thread in workers):
+    assert time.monotonic() - last < 2 * idle, "pool threads outlived twice the idle period"
+    time.sleep(0.01)
+started = pool_threads()
+assert not started, f"{len(started)} pool threads started as the idle ones exited, no call running"
+"""
+
+
+@pytest.mark.timing
+@pytest.mark.skipif(sys.platform != "linux", reason="follows threads in /proc")
+def test_idle_exit_starts_no_thread():
+    if cpus_allowed() < 3:
+        pytest.skip("a pool of one worker has none left asleep by a wake")
+    done = run_python(
+        "-W",
+        "ignore",
+        "-c",
+        _IDLE_EXIT,
+        str(Path(__file__).parent),
+        str(idle_exit_seconds()),
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
 @pytest.mark.timing
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc; forks inside a call (POSIX)")
 def test_sequences_of_calls():

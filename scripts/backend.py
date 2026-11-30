@@ -136,6 +136,14 @@ def build(config: builder.Config) -> builder.Target:
     Write the plan and run ninja on it: the extension, and in fuzz builds the
     harnesses, all in `config.build_dir`.
     """
+    # the guest's C its sources make now: an sdist carries it, and one whose
+    # draco sources were patched since carries a guest that isn't theirs
+    if not builder.guest_current():
+        sys.exit(
+            "src/sandbox/generated/, the sandbox's guest as C, is missing or isn't what its sources "
+            "make: build it with `uv run scripts guest` from a checkout of trimkit (in Docker, with "
+            "wasi-sdk and wabt's wasm2c), as every sdist carries it"
+        )
     target = builder.Target.current(config)
     builder.write(target)
     # every failure in one run, rather than the first few
@@ -174,15 +182,16 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None) 
 
 def build_sdist(sdist_directory, config_settings=None) -> str:
     """
-    In a git checkout the tracked files, so its loose files never ship, and
-    otherwise (an export, or an unpacked sdist) every file there is.
+    In a git checkout the tracked files and the guest's C (src/sandbox/generated/), so
+    its loose files never ship, and otherwise (an export, or an unpacked
+    sdist) every file there is.
     """
     if config_settings:
         sys.exit(f"sdists take no config settings, not {config_settings}")
     meta = project()
     base = f"{meta['name']}-{meta['version']}"
     filename = f"{base}.tar.gz"
-    candidates = builder.tracked() if (ROOT / ".git").exists() else ROOT.rglob("*")
+    candidates = builder.tracked() | builder.generated() if (ROOT / ".git").exists() else ROOT.rglob("*")
     files = sorted(
         p
         for p in candidates

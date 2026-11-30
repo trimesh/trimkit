@@ -17,6 +17,7 @@ from helpers import (
     cycloidal,
     device_scene,
     exploded,
+    in_plane_ray,
     run_python,
     same_answers,
     sphere,
@@ -49,6 +50,15 @@ def instances(count, seed):
     matrices[:, 1, 0] = np.sin(angles)
     matrices[:, 1, 1] = np.cos(angles) * rng.uniform(0.5, 2.0, count)
     return matrices
+
+
+def test_device_ends_a_ray_in_a_triangles_plane(device_required):
+    # as the CPU does (test_bvh.py), stepping only forward: the same answer
+    vertices, faces, origin, direction = in_plane_ray()
+    cpu = trimkit.RayScene([(vertices, faces)]).intersect(origin, direction, maximum_hits=16)
+    gpu = device_scene([(vertices, faces)], device_required).intersect(origin, direction, maximum_hits=16)
+    assert len(cpu[0]) < 16
+    assert same_answers(gpu, cpu)
 
 
 @pytest.mark.parametrize("mesh", [sphere(40, 80), box()], ids=["sphere", "box"])

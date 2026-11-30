@@ -13,6 +13,7 @@ from helpers import (
     first_hits,
     flatten,
     heap_in_use,
+    in_plane_ray,
     nearest_rows,
     overlapping,
     ray_scene,
@@ -198,6 +199,37 @@ def test_flat_mesh_with_spatial_splits():
     # straight down onto z = 0, every ray lands at its own height to an ulp
     assert (faces_hit >= 0).all()
     assert (np.abs(distances - origins[:, 2]) <= np.spacing(origins[:, 2])).all()
+
+
+def test_failed_spatial_split_keeps_its_faces():
+    # the spatial-split builder gives up on a split that leaves every triangle
+    # on one side, and makes a leaf of them: that leaf started where they had
+    # been, not where the split had moved them, and lost faces, until a
+    # vendored patch. Twelve triangles in two boxes, which no plane sorts by
+    # centre, and a needle of no area past their end, one ulp off straight,
+    # whose tip is counted as the far side and holds nothing
+    pages = np.array(
+        [[(0, 0, 0), (4, 0, 4), (0.5 + 0.5 * j, 13.75, 3.5 - 0.5 * j)] for j in range(6)]
+        + [[(0, 3.5, 4), (4, 3.5, 0), (0.75 + 0.5 * j, 13.75, 0.75 + 0.5 * j)] for j in range(6)],
+        dtype=float,
+    )
+    needle = np.array([(2.25, 0.25, 2.25), (2.25, 16, 2.25), (2.25, 16, 2.25)], dtype=float)
+    # over 100k triangles takes that builder: the same cluster on a grid, far
+    # apart, and at whole numbers so each is binned exactly as the others
+    count = 100_000 // 13 + 1
+    at = 64.0 * np.argwhere(np.ones((20, 20, 20), dtype=bool))[:count]
+    pages = (at[:, None, None] + pages).reshape(-1, 3, 3)
+    needles = at[:, None] + needle
+    needles[:, 1:, 2] = np.nextafter(needles[:, 1:, 2], np.inf)
+    vertices = np.concatenate([pages, needles]).reshape(-1, 3)
+    faces = np.arange(len(vertices), dtype=np.int64).reshape(-1, 3)
+    assert len(faces) >= 100_000
+    # from just off the middle of each triangle, a ray at it hits it first
+    normals = np.cross(pages[:, 1] - pages[:, 0], pages[:, 2] - pages[:, 0])
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    origins = pages.mean(axis=1) + normals / 1024
+    _, faces_hit, _ = first_hits(scene_of(vertices, faces), origins, -normals)
+    assert np.array_equal(faces_hit, np.arange(len(pages), dtype=np.int64))
 
 
 def _transforms(rng, k):
@@ -877,6 +909,17 @@ def test_hit_counts_tell_inside_from_outside():
     rays, _, _, distances = scene.intersect(np.tile(origin, (len(targets), 1)), targets - origin)
     assert np.array_equal(np.bincount(rays, minlength=len(targets)), np.ones(len(targets), dtype=np.int64))
     assert (parameters(distances, (targets - origin)[rays]) <= 1 + 1e-9).all()
+
+
+def test_a_ray_in_a_triangles_plane_ends():
+    # a ray in a triangle's plane touches it along a segment, at 0 from the
+    # ray's origin, behind the last crossing: stepping past that moved the
+    # origin back, to cross the same two triangles forever
+    vertices, faces, origin, direction = in_plane_ray()
+    # capped past its 10 faces, which caps nothing that ends: nearest first,
+    # each crossing once
+    _, _, crossed, distances = scene_of(vertices, faces).intersect(origin, direction, maximum_hits=16)
+    assert len(crossed) == len(set(crossed.tolist())) and (np.diff(distances) > 0).all()
 
 
 def test_maximum_hits_caps_each_ray():

@@ -534,7 +534,8 @@ bool place_instances(const RayMeshTrees& trees, RayTopLevel* top) {
 // crossing is one hit, the triangle the traversal found first: so a ray's
 // count of hits is its count of crossings, which tells inside from
 // outside. The moved origin is rounded, so the triangle just crossed can
-// come back at about zero distance: then the step past it doubles, from
+// come back at about zero distance, and a triangle the ray lies in comes
+// back no farther than the last crossing: then the step past it doubles, from
 // about 1e-12 of the scene (what the nodes are padded by), or a few ulps of
 // a far hit, and two surfaces closer than that step count once. Each hit's distance is then
 // measured again from the ray's own origin, by tinybvh's triangle test on
@@ -567,16 +568,6 @@ void crossings(const RayMeshTrees& trees, const RayTopLevel& level, const double
         const std::size_t placed_at = static_cast<std::size_t>(ray.hit.inst);
         const std::int64_t instance = level.direct != nullptr ? level.which[0] : level.which[placed_at];
         const std::int64_t face = static_cast<std::int64_t>(ray.hit.prim);
-        if (instance == last_instance && face == last_face) {
-            // found again from the rounding: farther past it, and past the
-            // whole scene is nothing left to find
-            step *= 2.0;
-            if (step > scene) {
-                break;
-            }
-            along = last_t + step;
-            continue;
-        }
         // the distance from the ray's own origin: what the traversal measured
         // when it started there, else measured again by tinybvh's triangle
         // test from there, in the mesh's frame as the top level carries rays
@@ -595,6 +586,19 @@ void crossings(const RayMeshTrees& trees, const RayTopLevel& level, const double
             const std::uint64_t* corners = mesh->vertIdx + (3 * ray.hit.prim);
             mesh->IntersectTri(exact, ray.hit.prim, mesh->verts, corners[0], corners[1], corners[2]);
             t = exact.hit.t < BVH_DBL_FAR ? exact.hit.t : along + ray.hit.t;
+        }
+        // the last crossing again: its triangle found again from the rounding,
+        // or one no farther (a ray in a triangle's plane touches it along a
+        // segment, measured from where that starts, which may be behind the
+        // moved origin). Farther past it, so the origin never moves back, and
+        // past the whole scene is nothing left to find
+        if ((instance == last_instance && face == last_face) || (count > 0 && t <= last_t)) {
+            step *= 2.0;
+            if (step > scene) {
+                break;
+            }
+            along = last_t + step;
+            continue;
         }
         emit(instance, face, t);
         count++;

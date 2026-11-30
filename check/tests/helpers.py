@@ -29,6 +29,8 @@ import pytest
 # it copies raw bytes): test_invariants asserts that, and everything else
 # skips draco there, saying so
 LITTLE_ENDIAN = sys.byteorder == "little"
+# the public calls whose formats are little-endian, which refuse to run elsewhere
+LITTLE_ENDIAN_ONLY = ("exchange.draco_", "exchange.meshopt_")
 
 
 def run_python(
@@ -106,8 +108,10 @@ def runs_here(name: str) -> None:
     """
     Skip a test of public call `name` where it refuses to run at all, with why.
     """
-    if name.startswith("exchange.draco_") and not LITTLE_ENDIAN:
-        pytest.skip("draco refuses big-endian machines, as test_draco_refuses_only_big_endian asserts")
+    if name.startswith(LITTLE_ENDIAN_ONLY) and not LITTLE_ENDIAN:
+        pytest.skip(
+            "draco and meshopt refuse big-endian machines, as test_draco_refuses_only_big_endian asserts"
+        )
 
 
 def _varint(number: int) -> bytes:
@@ -372,6 +376,45 @@ def ray_scene(meshes, matrices=None, index=None):
     return scene
 
 
+def in_plane_ray():
+    """
+    A mesh and a ray from one of its vertices along an edge, in that edge's
+    triangle's plane, as check/fuzz/atheris_bindings.py found them: (vertices,
+    faces, origin, direction).
+    """
+    vertices = np.array(
+        [
+            [48, 105, 22],
+            [48, 133, 133],
+            [133, 133, 149],
+            [133, 133, 40],
+            [133, 133, 133],
+            [116, 49, 79],
+            [79, 79, 79],
+            [79, 79, 0],
+            [0, 0, 0],
+            [0, 79, 79],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [8, 8, 5],
+            [2, 6, 6],
+            [4, 2, 6],
+            [2, 5, 0],
+            [4, 5, 5],
+            [5, 5, 4],
+            [8, 8, 9],
+            [5, 5, 5],
+            [5, 5, 5],
+            [5, 4, 5],
+        ],
+        dtype=np.int64,
+    )
+    return vertices, faces, np.array([79.0, 79.0, 79.0]), np.full(3, 960051513.0)
+
+
 def ball_runs(radius: int) -> np.ndarray:
     """
     The voxels within `radius` of the origin as (n, 4) runs along +Z.
@@ -408,6 +451,8 @@ def leaves(result) -> list:
 
     if isinstance(result, (tuple, list)):
         return [a for r in result for a in leaves(r)]
+    if isinstance(result, dict):
+        return [a for key in sorted(result) for a in (key, *leaves(result[key]))]
     if isinstance(result, trimkit.CollisionResult):
         return leaves(collision_fields(result))
     if isinstance(result, trimkit.Boxes):
@@ -698,6 +743,8 @@ def families(annotation: ast.expr | str) -> dict[str, Callable]:
             found.update(SCALAR_FAMILIES[text])
         elif text == "Mesh":
             found.update(_mesh_families())
+        elif text in ("bytes", "memoryview") and accepted:
+            pass  # a byte buffer: its (n,) uint8 array's family yields these (_buffers)
         elif isinstance(named, type) and issubclass(named, enum.Enum):
             found.update(_enum_families(named))
         elif isinstance(member, ast.Subscript) and ast.unparse(member.value) == "Sequence":
@@ -855,7 +902,10 @@ def _two(value, context):
 
 def _buffers(value, context):
     # the buffer as bytes or a memoryview reads the same, and cut short or
-    # with a byte flipped is refused or reads as something consistent
+    # with a byte flipped is refused or reads as something consistent: a
+    # buffer is one dimension, and rows of bytes aren't bytes
+    if value.ndim != 1:
+        return
     yield Variant(value.tobytes(), True, AS_GIVEN)
     yield Variant(memoryview(value.tobytes()), True, AS_GIVEN)
     yield Variant(value[: len(value) // 2].copy(), None)
@@ -927,7 +977,9 @@ def _array_families(dtype, ndim, accepted: tuple) -> dict:
     return {
         f"{label} {family}": guarded(make)
         for family, kinds, make in ARRAY_FAMILIES
-        if codes & set(kinds) and not (family in ("fortran", "flipped") and ndim is not None and ndim < 2)
+        if codes & set(kinds)
+        and not (family in ("fortran", "flipped") and ndim is not None and ndim < 2)
+        and not (family == "bytes" and ndim not in (None, 1))
     }
 
 
@@ -1283,7 +1335,9 @@ def _check_warnings(caught, arguments: dict, variant: Variant | None) -> None:
 def _check_refusal(name: str, refused: BaseException, variant: Variant | None) -> None:
     if isinstance(refused, KeyboardInterrupt):
         raise refused
-    big_endian = isinstance(refused, NotImplementedError) and name.startswith("exchange.draco_")
+    big_endian = isinstance(refused, NotImplementedError) and name.startswith(LITTLE_ENDIAN_ONLY)
+    # not RuntimeError, which draco_decode documents: a trap in the sandbox's
+    # guest is a draco bug to find and patch, as a native crash would be
     contract = (ValueError, TypeError, MemoryError)
     if not isinstance(refused, contract) and not (big_endian and not LITTLE_ENDIAN):
         raise AssertionError(f"{name} raised outside the error contract") from refused
@@ -1883,23 +1937,72 @@ def _draco_matches(faces, decoded, source: dict) -> None:
 def _draco_encode_oracle(arguments: dict, answer) -> None:
     import trimkit
 
-    every = np.arange(len(arguments["attributes"]), dtype=np.int64)
-    _draco_matches(*trimkit.exchange.draco_decode(answer, every), arguments)
+    [(faces, by_id)] = trimkit.exchange.draco_decode([answer])
+    assert sorted(by_id) == list(range(len(arguments["attributes"])))
+    _draco_matches(faces, [by_id[i] for i in sorted(by_id)], arguments)
 
 
 def _draco_decode_oracle(arguments: dict, answer) -> None:
     import trimkit
 
-    faces, decoded = answer
-    wanted = np.asarray(arguments["draco_attributes"], np.int64)
-    assert len(decoded) == len(wanted) and isinstance(decoded, tuple)
-    for values in decoded:
-        assert faces.min(initial=0) >= 0 and faces.max(initial=-1) < len(values)
+    buffers = arguments["buffers"]
+    assert isinstance(answer, list) and len(answer) == len(buffers)
     # the small form's buffer, whole, decodes to what it was encoded from
     source = _draco_forms()[1]
-    if bytes(arguments["buffer"]) == trimkit.exchange.draco_encode(**source):
-        chosen = [source["attributes"][i] for i in wanted]
-        _draco_matches(faces, decoded, {**source, "attributes": chosen, "kinds": source["kinds"][wanted]})
+    whole = trimkit.exchange.draco_encode(**source)
+    for buffer, (faces, by_id) in zip(buffers, answer, strict=True):
+        assert isinstance(by_id, dict)
+        points = {len(values) for values in by_id.values()}
+        assert len(points) <= 1
+        assert faces.min(initial=0) >= 0 and faces.max(initial=-1) < next(iter(points), 0)
+        if bytes(buffer) == whole:
+            _draco_matches(faces, [by_id[i] for i in sorted(by_id)], source)
+
+
+def _meshopt_layouts(views, modes) -> np.ndarray:
+    # the layout each view decodes with, unfiltered
+    return np.array(
+        [[len(v), v.shape[1], m, 0] for v, m in zip(views, modes, strict=True)], np.int64
+    ).reshape((-1, 4))
+
+
+def _meshopt_views_match(decoded, views, modes) -> None:
+    # attributes and indices exactly, triangles each the same up to which vertex starts it
+    for out, given_view, mode in zip(decoded, views, modes, strict=True):
+        rows = np.asarray(given_view)
+        assert out.dtype == np.uint8 and out.shape == rows.shape
+        if int(mode) != 1:
+            assert np.array_equal(out, rows)
+            continue
+        kind = np.uint16 if rows.shape[1] == 2 else np.uint32
+        got, given = out.view(kind).reshape(-1, 3), rows.view(kind).reshape(-1, 3)
+        assert all(
+            any(np.array_equal(g, np.roll(w, -k)) for k in range(3)) for g, w in zip(got, given, strict=True)
+        )
+
+
+def _meshopt_encode_oracle(arguments: dict, answer) -> None:
+    import trimkit
+
+    views, modes = arguments["views"], arguments["modes"]
+    assert isinstance(answer, list) and len(answer) == len(views)
+    decoded = trimkit.exchange.meshopt_decode(answer, _meshopt_layouts(views, modes))
+    _meshopt_views_match(decoded, views, modes)
+
+
+def _meshopt_decode_oracle(arguments: dict, answer) -> None:
+    layouts = np.asarray(arguments["layouts"])
+    assert isinstance(answer, list) and len(answer) == len(arguments["buffers"])
+    for out, row in zip(answer, layouts, strict=True):
+        assert out.dtype == np.uint8 and out.shape == (row[0], row[1])
+    # the small form's buffers, whole, decode to what they were encoded from
+    form = _meshopt_form()
+    if (
+        all(bytes(b) == e for b, e in zip(arguments["buffers"], form["buffers"], strict=False))
+        and len(arguments["buffers"]) == len(form["buffers"])
+        and np.array_equal(layouts, form["layouts"])
+    ):
+        _meshopt_views_match(answer, form["views"], form["modes"])
 
 
 def _svg_parse_oracle(arguments: dict, answer) -> None:
@@ -2150,10 +2253,37 @@ def _draco_primitive(count: int) -> dict:
     return {"faces": faces, "attributes": position, "kinds": np.array([0], dtype=np.int64)}
 
 
-def _draco_buffer(source: dict, wanted: list) -> dict:
-    # what decodes the attributes `wanted` of a primitive, encoded
-    buffer = call("exchange.draco_encode", source)
-    return {"buffer": np.frombuffer(buffer, np.uint8), "draco_attributes": np.array(wanted, dtype=np.int64)}
+def _draco_buffers(*sources: dict) -> dict:
+    # what decodes primitives, encoded
+    return {"buffers": [np.frombuffer(call("exchange.draco_encode", s), np.uint8) for s in sources]}
+
+
+def _meshopt_views(rows: int) -> tuple[list, np.ndarray]:
+    # one view of each mode: smooth attributes, triangles, a sequence of indices
+    rng = np.random.default_rng(rows)
+    attributes = (np.cumsum(rng.integers(-2, 3, (rows, 12)), axis=0) % 256).astype(np.uint8)
+    triangles = rng.integers(0, max(rows, 1), 3 * rows).astype(np.uint32).view(np.uint8).reshape(-1, 4)
+    indices = rng.integers(0, 60_000, rows).astype(np.uint16).view(np.uint8).reshape(-1, 2)
+    return [attributes, triangles, indices], np.array([0, 1, 2], dtype=np.int64)
+
+
+def _meshopt_form(rows: int = 40) -> dict:
+    # views, their modes, and what meshopt_decode takes to get them back
+    import trimkit
+
+    views, modes = _meshopt_views(rows)
+    buffers = trimkit.exchange.meshopt_encode(views, modes)
+    return {"views": views, "modes": modes, "buffers": buffers, "layouts": _meshopt_layouts(views, modes)}
+
+
+def _meshopt_decode_arguments(rows: int) -> dict:
+    form = _meshopt_form(rows)
+    return {"buffers": [np.frombuffer(b, np.uint8) for b in form["buffers"]], "layouts": form["layouts"]}
+
+
+def _meshopt_encode_arguments(rows: int) -> dict:
+    views, modes = _meshopt_views(rows)
+    return {"views": views, "modes": modes}
 
 
 SVG_PATH = "M0 0 c1 2 3 4 5 6 a3 2 30 1 0 4 4 l1 -1 a2 2 0 0 1 3 0 q1 2 3 4 Z m 2 2 h 3 v 1 z"
@@ -2323,11 +2453,26 @@ CASES: dict[str, PublicCallCase] = {
         PublicCallCase(
             "exchange.draco_decode",
             _draco_decode_oracle,
-            lambda: [_draco_buffer(_draco_forms()[1], [1, 0])],
-            NO_PRIMITIVE,
-            lambda: _draco_buffer(_draco_primitive(200_000), [0]),
-            lambda: _draco_buffer(_draco_primitive(2_000_000), [0]),
-            {"draco_attributes": lambda a: (0, 2)},
+            lambda: [_draco_buffers(_draco_forms()[1], _draco_forms()[0])],
+            lambda: {"buffers": []},
+            lambda: _draco_buffers(_draco_primitive(200_000)),
+            lambda: _draco_buffers(_draco_primitive(2_000_000)),
+        ),
+        PublicCallCase(
+            "exchange.meshopt_encode",
+            _meshopt_encode_oracle,
+            lambda: [_meshopt_encode_arguments(40)],
+            lambda: {"views": [], "modes": np.zeros(0, dtype=np.int64)},
+            lambda: _meshopt_encode_arguments(200_000),
+            lambda: _meshopt_encode_arguments(2_000_000),
+        ),
+        PublicCallCase(
+            "exchange.meshopt_decode",
+            _meshopt_decode_oracle,
+            lambda: [_meshopt_decode_arguments(40)],
+            lambda: {"buffers": [], "layouts": np.zeros((0, 4), dtype=np.int64)},
+            lambda: _meshopt_decode_arguments(200_000),
+            lambda: _meshopt_decode_arguments(2_000_000),
         ),
         PublicCallCase(
             "exchange.svg_parse",

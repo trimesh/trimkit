@@ -47,7 +47,7 @@ lengths up to 32, so an unpatched draco reads these buffers too.
 
 Not fixed here: past a range of 2**31 - 2 the wrap transform's bounds fail, and
 PredictionSchemeWrapEncodingTransform::Init ignores that, so draco writes a
-buffer its own decoder refuses. That is its format's limit, so src/draco.cpp
+buffer its own decoder refuses. That is its format's limit, so src/sandbox/draco.cpp
 refuses those integers before encoding, including every case in 1 that crashed.
 
 Why nobody hits these: draco's usual settings put positions at 11 to 14 bits and

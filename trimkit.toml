@@ -43,6 +43,12 @@
 #   fuzz               libFuzzer harnesses check/fuzz/HARNESS.cpp, linked with
 #                      the part's unit, the very object the extension links
 #   seeds              a program check/fuzz/SEEDS.cpp writing seeds for harness NAME
+#   guest              true for a sandboxed library (src/sandbox/draco.hpp):
+#                      its unit, src/sandbox/NAME.cpp, is compiled into the
+#                      sandbox's guest by `uv run scripts guest`, never into
+#                      the module, and natively only for its fuzz harnesses
+#                      and the checks of our code. A part that isn't a
+#                      guest may keep its unit there too (the sandbox's host)
 #
 # [extension], the one extension, the package `trimkit` itself:
 #   budget             the most bytes it may be stripped in a wheel, about
@@ -193,7 +199,7 @@ include = ["vendor/dragonbox/include/dragonbox"]
 repo = "google/draco"
 ref = "main"
 commit = "80bd29bb2c2badfada765dfd4c6de571e5fe8273"
-tree_sha256 = "2e13c81da506788877569ecc250e15d6b82aadcebfbe957e083321ff96623693"
+tree_sha256 = "3d8d2e645bcb3e8e43d368ea4b528d9ea44c4dfb43f60641901af707e6108b01"
 spdx = "Apache-2.0"
 # its LICENSE is the bare Apache text: this is the notice its sources carry
 copyright = "Copyright 2016 The Draco Authors"
@@ -202,13 +208,16 @@ sources = ["vendor/draco/src/draco/**/*.cc"]
 include = ["vendor/draco/src", "src/config"]
 
 [upstream.draco.patches]
-"draco-symbol-encoding.patch" = "7d3c5269e41ecbf423711171411be8d71407b1344e5f843e9f91e2c7b8f6489a"
+"draco-no-edgebreaker-encoder.patch" = "0441c925bd31b923cf00d6785188e12fa3ff2bf858ec9ca71ed2553658b57826"
+"draco-no-iostream.patch" = "3021e1836235ef18d551eea64fe065b9972d39d4255633fc3de9a395e68d313d"
+"draco-one-probability-sort.patch" = "a59ac1018b6121a3b0c34f732bd94ec4f077a91c8e4d9569661f4164021e80da"
+"draco-symbol-encoding.patch" = "8fdc5f052152d05170b24363e9dd68a132b66974b8d47f7c99240fdf9280608b"
 
 [upstream.tinybvh]
 repo = "jbikker/tinybvh"
 ref = "main"
 commit = "c9be3103cc9693b456b0a0353927c11cac7d710f"
-tree_sha256 = "43c7b72063b8dc99cbeeeaba3258556bd5bf582c0cb1d5f3fbd12d466d785522"
+tree_sha256 = "dac3cbd8bc48a0326ca7d415a374e86dec66a5f525a6e062d6c74cc0ebb75118"
 spdx = "MIT"
 keep = ["LICENSE"]
 # the implementation unit is a two-line file of ours that defines
@@ -224,6 +233,7 @@ NO_CUSTOM_GEOMETRY = "a feature we don't use"
 NO_THREADED_BUILDS = "build on the calling thread: threaded builds gained 1-8% (1M faces 205 vs 207 ms, 2026-11-01) and overflowed musl's 128 KB thread stacks in BuildHQ (SIGSEGV), which no dlopen'ed module can raise"
 
 [upstream.tinybvh.patches]
+"tinybvh-failed-split-leaf.patch" = "5d8fa3bbe5bf233e2089efd207413bce23e106b54535f36ce0e566c349d75812"
 "tinybvh-flat-node-bins.patch" = "2f612b89a89c8b5d163f17d0ed6e22d9b89d129857b87ab5de4e40aed48455ba"
 
 [upstream.vulkan_headers]
@@ -242,12 +252,55 @@ include = ["vendor/vulkan_headers/include"]
 repo = "zeux/meshoptimizer"
 ref = "v1.3"
 commit = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"
-tree_sha256 = "488aba68059ba92d2aab5d022d7f7209ee75a1829e831276bd79dff1c0bace8a"
+tree_sha256 = "012242ec1525f101e931dc20a9348e1540897034f94793f8dbd16053bbf86b2c"
 spdx = "MIT"
-# only the simplifier: it needs nothing else from the library
-keep = ["LICENSE.md", "src/simplifier.cpp"]
-sources = ["vendor/meshoptimizer/src/simplifier.cpp"]
+# the simplifier, and the vertex and index codecs and filters of glTF's
+# EXT_meshopt_compression: they need nothing else from the library
+keep = ["LICENSE.md", "src/simplifier.cpp", "src/vertexcodec.cpp", "src/indexcodec.cpp", "src/vertexfilter.cpp"]
+sources = [
+    "vendor/meshoptimizer/src/simplifier.cpp",
+    "vendor/meshoptimizer/src/vertexcodec.cpp",
+    "vendor/meshoptimizer/src/indexcodec.cpp",
+    "vendor/meshoptimizer/src/vertexfilter.cpp",
+]
 include = ["vendor/meshoptimizer/src"]
+
+[upstream.meshoptimizer.patches]
+"meshoptimizer-clang-windows-neon.patch" = "578d9de458e40f7c8560444ac27ae81e41002788e13c94a3cc83eddd616277fc"
+"meshoptimizer-index-delta-magnitude.patch" = "d92bbb2ea6dba90ff2cb72ff29b6493f7f92e20b90c91e08cb68f3ad6da190e3"
+
+# wasm2c's runtime alone, which the C it writes of the guest calls: memory,
+# tables, traps and the call stack's depth. The guest's C
+# (src/sandbox/generated/guest.c) and the runtime, included whole by
+# src/sandbox/runtime.c with its allocations through the door, are what it
+# compiles
+[upstream.wabt]
+repo = "WebAssembly/wabt"
+ref = "1.0.42"
+commit = "ff0ef7e0009402740c805a9744c09b05be063e48"
+tree_sha256 = "120d2b6f7c2d2d5450a3bbfc2c9bea816b3e91f85e9b4368d867f6d34d9d343d"
+spdx = "Apache-2.0"
+# its LICENSE is the bare Apache text: this is the notice its sources carry
+copyright = "Copyright 2018 WebAssembly Community Group participants"
+keep = ["LICENSE"]
+requires = ["simde"]
+sources = ["src/sandbox/generated/guest.c", "src/sandbox/runtime.c"]
+include = ["vendor/wabt/wasm2c", "src/sandbox/generated"]
+
+[upstream.wabt.defines]
+"WASM_RT_USE_MMAP=0" = "memory from the allocation door, grown as asked, never a reservation the door can't see"
+"WASM_RT_MEMCHECK_BOUNDS_CHECK=1" = "every access checked in code: no signal handler in Python's process"
+"WASM_RT_MAX_CALL_STACK_DEPTH=500" = "wabt's own default, pinned: a guest frame is at most about 920 bytes of the host's stack (clang -O2, x86-64), so the deepest guest is about 460 KB of the calling thread's"
+
+# WebAssembly's SIMD in portable C, which wasm2c's C of the guest uses
+[upstream.simde]
+repo = "simd-everywhere/simde"
+ref = "v0.8.2"
+commit = "71fd833d9666141edcd1d3c109a80e228303d8d7"
+tree_sha256 = "0bfe6088d61da2b780415833608221eeeff3a08a4de307053d8087047923a2d9"
+spdx = "MIT"
+keep = ["COPYING"]
+include = ["vendor/simde"]
 
 # collision and distance between meshes: coal's BVH traversal and GJK/EPA,
 # only what our binding reaches. The one Boost.Math constant and Boost.Assert
@@ -341,11 +394,13 @@ fuzz = ["vhacd"]
 upstreams = ["xatlas"]
 fuzz = ["xatlas"]
 
+# sandboxed: src/sandbox/draco.cpp runs inside the guest
 [part.draco]
 upstreams = ["draco"]
 fuzz = ["draco", "draco_roundtrip"]
 # our binding only writes sequential buffers, but most exporters write edgebreaker
 seeds = "draco_seeds"
+guest = true
 
 [part.svg]
 upstreams = ["fast_float", "dragonbox"]
@@ -353,7 +408,14 @@ fuzz = ["svgpath", "svgpath_format"]
 
 [part.meshoptimizer]
 upstreams = ["meshoptimizer"]
-fuzz = ["meshoptimizer"]
+fuzz = ["meshoptimizer", "meshoptimizer_codec"]
+
+# the sandbox's host (src/sandbox/sandbox.cpp): the guest as the C wasm2c
+# made of it (src/sandbox/generated/, built by `uv run scripts guest`), its
+# runtime, and each call run in a fresh instance
+[part.sandbox]
+upstreams = ["wabt", "simde"]
+fuzz = []
 
 [part.collision]
 upstreams = ["coal", "eigen"]

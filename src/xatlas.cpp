@@ -8,6 +8,7 @@
 
 #include <xatlas.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -36,12 +37,20 @@ void xatlas::TrimkitRunTasks(std::uint32_t count, void (*run)(void* context, std
 
 namespace {
 
+// what xatlas's progress callback polls, and whether it cancelled the run
+struct XatlasProgress {
+    trimkit::parallel::Stop stop;
+    std::atomic<bool> cancelled{false};
+};
+
 // xatlas reports progress from whichever thread runs a task, and stops when
 // the Stop says so (only the calling thread's look can see Ctrl-C)
-// cppcheck-suppress constParameterCallback ; xatlas's callback type, which takes a void*
 bool progress(xatlas::ProgressCategory /*category*/, int /*percent*/, void* context) {
-    const auto& stop = *static_cast<const trimkit::parallel::Stop*>(context);
-    return !trimkit::stopped(stop);
+    auto& polled = *static_cast<XatlasProgress*>(context);
+    if (trimkit::stopped(polled.stop)) {
+        polled.cancelled = true;
+    }
+    return !polled.cancelled;
 }
 
 }  // namespace
@@ -81,8 +90,7 @@ void trimkit::parametrize_mesh(const double* vertices, std::size_t vertex_count,
     xatlas::Atlas* atlas = xatlas::Create();
     // freed however this block ends, a std::bad_alloc included
     const std::unique_ptr<xatlas::Atlas, void (*)(xatlas::Atlas*)> owner(atlas, &xatlas::Destroy);
-    // xatlas takes a context it may write through: a copy of the Stop
-    parallel::Stop polled = stop;
+    XatlasProgress polled{stop};
     xatlas::SetProgressCallback(atlas, &progress, &polled);
     const xatlas::AddMeshError error = xatlas::AddMesh(atlas, mesh);
     if (error == xatlas::AddMeshError::Success) {
@@ -92,7 +100,9 @@ void trimkit::parametrize_mesh(const double* vertices, std::size_t vertex_count,
         pack.maxChartSize = 4096;
         xatlas::Generate(atlas, xatlas::ChartOptions(), pack);
     }
-    if (stopped(stop)) {
+    // only a run the callback cancelled, which xatlas cut short: a Ctrl-C
+    // after its last report leaves it whole, and Python raises it on return
+    if (polled.cancelled) {
         throw Stopped{};
     }
     if (error != xatlas::AddMeshError::Success) {

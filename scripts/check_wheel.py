@@ -93,7 +93,11 @@ IN_PROCESS = """
     __pthread_key_create
     pthread_once pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait pthread_cond_broadcast
     sched_getaffinity __sched_cpualloc __sched_cpucount __sched_cpufree sysconf clock_gettime
+    __sigsetjmp sigsetjmp __longjmp_chk siglongjmp trunc
 """
+# (the last line is the sandbox's runtime, src/sandbox/runtime.c: a trap
+# returns to the call that ran the guest by sigsetjmp and siglongjmp, glibc's
+# names or musl's, and the guest's floats round toward zero as WebAssembly's do)
 C_IMPORTS = {*IN_PROCESS.split(), *" ".join(REACHING).split()}
 # the C++ runtime's, but for what reaches files, devices or threads
 CXX_RUNTIME = re.compile(r"_Z|__cxa_|_Unwind_|__gxx_personality|__dynamic_cast")

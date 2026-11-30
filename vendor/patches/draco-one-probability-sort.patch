@@ -1,0 +1,59 @@
+kind: perf
+
+upstream: not reported; it changes no behavior.
+
+RAnsSymbolEncoder is a template over the symbol bit length, and EncodeSymbols
+instantiates it for every length from 1 to 18. Its ProbabilityLess functor was
+a nested struct, so each length was a new comparator type and std::stable_sort,
+with its inplace_merge, was compiled 18 times over. The functor reads only
+rans_sym, which no length changes, so it moves outside the template as
+RAnsProbabilityLess, and the class names it as before. The sort runs once per
+probability table, never per symbol.
+
+In draco's WebAssembly guest (src/sandbox/guest.cpp), whose C wasm2c writes at about
+17 bytes per byte of WebAssembly, those copies were 1.4 MB of the C. Measured
+2026-11-29 on the x86_64 dev build: the guest went from 530 KB to 459 KB of
+WebAssembly and from 9.0 MB to 7.8 MB of C. test_draco and test_golden cover
+that encodings are unchanged.
+
+--- a/src/draco/compression/entropy/rans_symbol_encoder.h
++++ b/src/draco/compression/entropy/rans_symbol_encoder.h
+@@ -26,6 +26,18 @@
+ 
+ namespace draco {
+ 
++//// TRIMKIT PATCH: perf.one-probability-sort
++// RAnsSymbolEncoder's functor sorting symbol ids by their probabilities, one
++// type for every bit length
++struct RAnsProbabilityLess {
++  explicit RAnsProbabilityLess(const std::vector<rans_sym>* probs)
++      : probabilities(probs) {}
++  bool operator()(int i, int j) const {
++    return probabilities->at(i).prob < probabilities->at(j).prob;
++  }
++  const std::vector<rans_sym>* probabilities;
++};
++//// TRIMKIT END PATCH
+ // A helper class for encoding symbols using the rANS algorithm (see ans.h).
+ // The class can be used to initialize and encode probability table needed by
+ // rANS, and to perform encoding of symbols into the provided EncoderBuffer.
+@@ -55,14 +67,11 @@
+   // symbol ids and their probabilities. We don't sort the probability table
+   // directly, because that would require an additional indirection during the
+   // EncodeSymbol() function.
+-  struct ProbabilityLess {
+-    explicit ProbabilityLess(const std::vector<rans_sym>* probs)
+-        : probabilities(probs) {}
+-    bool operator()(int i, int j) const {
+-      return probabilities->at(i).prob < probabilities->at(j).prob;
+-    }
+-    const std::vector<rans_sym>* probabilities;
+-  };
++  //// TRIMKIT PATCH: perf.one-probability-sort
++  // the functor outside the template (RAnsProbabilityLess), so its sort is
++  // instantiated once, not once per symbol bit length
++  using ProbabilityLess = RAnsProbabilityLess;
++  //// TRIMKIT END PATCH
+ 
+   // Encodes the probability table into the output buffer.
+   bool EncodeTable(EncoderBuffer* buffer);

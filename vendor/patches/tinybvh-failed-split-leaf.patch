@@ -1,0 +1,43 @@
+kind: fix
+upstream: not yet reported to tinybvh (its main still had it on 2026-11-30).
+
+BuildHQ, the spatial-split builder trimkit uses from 100,000 triangles,
+partitions a node's fragments into its slice of a scratch buffer, left ones
+from the start and right ones from the end, and copies the slice back. When
+a spatial split leaves every fragment on one side ("We shouldn't get here,
+but we do sometimes") it makes the node a leaf, but one that still starts
+where the fragments were before the copy. A right child keeps its fragments
+at the end of its slice, so when they all go left the leaf starts past them
+by the slice's spare slots: it loses that many faces, which rays then pass
+through, and holds its last ones twice. By reading, a root whose fragments
+all go right would read scratch memory nothing has written. The leaf now
+starts at the side that got them.
+
+How a split gets there: a triangle of no area an ulp off an axis is counted
+on the far side of a plane its tip crosses, but the tip's clipped box has no
+area and is left out, so that side holds one fragment in an empty box, costs
+nothing and wins. There is then nothing to cut and it stays whole, left.
+
+Found 2026-11-30 by fuzz/vulkan.cpp, which checks that every face is in some
+leaf: 38 triangles, face 35 in none, with or without our other patch.
+  unpatched: tests/test_bvh.py::test_failed_spatial_split_keeps_its_faces
+             fails, 9,779 of 92,316 rays missing the triangle each starts
+             just off
+  patched:   every ray hits its own
+Covered by: that test and that harness.
+
+--- a/tiny_bvh_base.h
++++ b/tiny_bvh_base.h
+@@ -3396,6 +3396,12 @@
+ 			if (leftCount == 0 || rightCount == 0)
+ 			{
+ 				// spatial split failed. We shouldn't get here, but we do sometimes..
++				//// TRIMKIT PATCH: fix.failed-split-leaf
++				// trimkit (vendor/patches/tinybvh-failed-split-leaf.patch): the copy back above moved
++				// the fragments to the one side that got them all, so the leaf starts there: left
++				// where they had been, it lost faces and read slots this split never wrote
++				node.leftFirst = leftCount == 0 ? B : sliceStart;
++				//// TRIMKIT END PATCH
+ 				FinalizeLeaf( node );
+ 				node.aabbMin = tinybvh_min( bestLMin, bestRMin );
+ 				node.aabbMax = tinybvh_max( bestLMax, bestRMax );

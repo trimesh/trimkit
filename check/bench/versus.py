@@ -179,7 +179,7 @@ row(
     "trimkit.exchange.draco_decode",
     "DracoPy",
     lambda: DracoPy.decode(legacy_buffer),
-    lambda: trimkit.exchange.draco_decode(np.frombuffer(buffer, np.uint8), np.array([0], dtype=np.int64)),
+    lambda: trimkit.exchange.draco_decode([buffer]),
     note="82k faces",
 )
 

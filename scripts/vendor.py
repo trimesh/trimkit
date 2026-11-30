@@ -123,17 +123,18 @@ def _scan(files: list[Path], flags: list[str]) -> tuple[set[Path], set[str]]:
     wheel target, and every include it couldn't find (`-MG`). No sysroot:
     standard headers are simply missing, which is all `-MM` needs.
     """
-    clang = shutil.which("clang++")
+    clang = shutil.which("clang")
     if clang is None:
-        sys.exit("`clang++` is not installed: closure upstreams are scanned with it")
+        sys.exit("`clang` is not installed: closure upstreams are scanned with it")
 
     def one(target: str) -> str:
+        # each file in its own language by its suffix, C (wasm2c's and its
+        # runtime's) or C++, at the driver's default standard
         command = [
             clang,
             f"--target={target}",
-            "-std=c++17",
-            "-nostdinc++",
             "-nostdlibinc",
+            "-nostdinc++",
             # fast_float #errors without this, which standard headers would define
             "-DFLT_EVAL_METHOD=0",
             *flags,
@@ -573,7 +574,10 @@ def _write_patches_table(name: str, digests: dict[str, str]) -> None:
         text = table.sub(lambda _: body, text, count=1)
     elif digests:
         # after the upstream's own table, before whatever table comes next
-        own = re.compile(rf"(\[upstream\.{re.escape(name)}\]\n(?:[^\[\n][^\n]*\n|\n)*?)(?=\n\[|\Z)", re.S)
+        # and the comment above it
+        own = re.compile(
+            rf"(\[upstream\.{re.escape(name)}\]\n(?:[^\[\n][^\n]*\n|\n)*?)(?=\n(?:#[^\n]*\n)*\[|\Z)", re.S
+        )
         text = own.sub(lambda m: m[1] + body.rstrip("\n") + "\n", text, count=1)
     TOML.write_text(text)
 
