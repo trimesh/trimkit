@@ -688,9 +688,7 @@ struct COAL_DLLAPI GJKSolver {
     this->support_func_cached_guess = this->gjk.support_hint;
 
     //// TRIMKIT PATCH: fix.gjk-collision-distance
-    // GJK said the shapes overlap: they are 0 apart, not the sliver its
-    // simplex stopped short of the origin by, which collision then compared
-    // to its threshold as a gap and reported no contact
+    // GJK said the shapes overlap: 0 apart, not the sliver it stopped short by
     distance = Scalar(0);
     //// TRIMKIT END PATCH
     p1 = p2 = normal = Vec3s::Constant(std::numeric_limits<Scalar>::max());

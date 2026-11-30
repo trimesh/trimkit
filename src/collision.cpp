@@ -43,6 +43,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -68,24 +69,30 @@ public:
     explicit CollisionMesh(const CollisionMeshInput& mesh) : face_count_(mesh.face_count) {
         if (face_count_ == 0) {
             // no model holds them, so a pickle can still give them back
-            loose_vertices_.assign(mesh.vertices, mesh.vertices + (3 * mesh.vertex_count));
+            append_checked(mesh.vertices, 3 * mesh.vertex_count, &loose_vertices_);
             return;
         }
+        std::vector<double> checked;
+        append_checked(mesh.vertices, 3 * mesh.vertex_count, &checked);
         // in coal's layout for addSubModel to copy into the model, which then
         // holds the only copy kept: the convex shape shares the model's
         std::vector<coal::Vec3s> vertices(mesh.vertex_count);
         for (std::size_t v = 0; v < mesh.vertex_count; v++) {
-            vertices[v] = coal::Vec3s(mesh.vertices[3 * v], mesh.vertices[(3 * v) + 1], mesh.vertices[(3 * v) + 2]);
+            vertices[v] = coal::Vec3s(checked[3 * v], checked[(3 * v) + 1], checked[(3 * v) + 2]);
         }
         std::vector<coal::Triangle32> triangles(face_count_);
         for (std::size_t f = 0; f < face_count_; f++) {
             triangles[f] = coal::Triangle32(mesh.faces[3 * f], mesh.faces[(3 * f) + 1], mesh.faces[(3 * f) + 2]);
         }
-        bounds_ = bounds_of(mesh.vertices, mesh.vertex_count);
+        bounds_ = bounds_of(checked.data(), mesh.vertex_count);
         model_ = std::make_shared<Model>();
-        model_->beginModel(static_cast<unsigned int>(face_count_), static_cast<unsigned int>(mesh.vertex_count));
-        model_->addSubModel(vertices, triangles);
-        model_->endModel();
+        // coal says what went wrong by return code (and a line on stderr):
+        // in this order, with these counts, nothing can, so any is a bug
+        if (model_->beginModel(static_cast<unsigned int>(face_count_), static_cast<unsigned int>(mesh.vertex_count)) !=
+                coal::BVH_OK ||
+            model_->addSubModel(vertices, triangles) != coal::BVH_OK || model_->endModel() != coal::BVH_OK) {
+            throw std::runtime_error("coal refused to build a mesh's hierarchy");
+        }
         if (mesh.convex) {
             convex_ = std::make_unique<Convex>(model_->vertices, static_cast<unsigned int>(mesh.vertex_count),
                                                model_->tri_indices, static_cast<unsigned int>(face_count_));

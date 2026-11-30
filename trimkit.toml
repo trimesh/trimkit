@@ -308,7 +308,7 @@ include = ["vendor/simde"]
 repo = "coal-library/coal"
 ref = "devel"
 commit = "83cdaa6addd580c11dadd2299476e6f08aece2f4"
-tree_sha256 = "60613e2149b92621cb92325887a930cb685ab91ea56203f70058a750d6b6488e"
+tree_sha256 = "a21dda3945c2ebc1d2c40ac79c8ba1b13b2bfad12120ba379a797233a1d6f75d"
 spdx = "BSD-3-Clause"
 keep = ["LICENSE"]
 requires = ["eigen"]
@@ -317,8 +317,8 @@ no_sanitize = { vptr = "convex support dispatches by casting a ConvexBase to emp
 include = ["vendor/coal/include", "vendor/coal/include/coal/third_party", "src/config/coal"]
 
 [upstream.coal.patches]
-"coal-gjk-collision-distance.patch" = "c7dd495fa01e78d75137790bd2a7344aa5117045b727f71e5554f76269335766"
-"coal-hierarchy-tree-array-leak.patch" = "4ec9a982489343d9661e765091b9f973ba462d6eac7b034fede4cd295bd98780"
+"coal-gjk-collision-distance.patch" = "edbad6c90b13df2bbbdfdf99bbe09cf16ef7d408734acff76345565e4b17adef"
+"coal-hierarchy-tree-array-leak.patch" = "1a5cf4be60c309346b8fbbec2543c83a31db19aab3205ce23f2601ebd0ecc597"
 "coal-support-warm-start.patch" = "80c477b76edc91d5162d75971f33aa97dac356f0532d1e36df44caa5378ad820"
 
 # coal's linear algebra, header only: only the headers coal and our binding
