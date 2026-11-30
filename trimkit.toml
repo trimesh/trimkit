@@ -214,7 +214,7 @@ include = ["vendor/draco/src", "src/config"]
 repo = "jbikker/tinybvh"
 ref = "main"
 commit = "c9be3103cc9693b456b0a0353927c11cac7d710f"
-tree_sha256 = "dac3cbd8bc48a0326ca7d415a374e86dec66a5f525a6e062d6c74cc0ebb75118"
+tree_sha256 = "0bbe0add3327932203fceece30aea9ccd6ff0fa61bf7559cac17a23d55a7586b"
 spdx = "MIT"
 keep = ["LICENSE"]
 # the implementation unit is a two-line file of ours that defines
@@ -230,8 +230,9 @@ NO_CUSTOM_GEOMETRY = "a feature we don't use"
 NO_THREADED_BUILDS = "build on the calling thread: threaded builds gained 1-8% (1M faces 205 vs 207 ms, 2026-11-01) and overflowed musl's 128 KB thread stacks in BuildHQ (SIGSEGV), which no dlopen'ed module can raise"
 
 [upstream.tinybvh.patches]
-"tinybvh-failed-split-leaf.patch" = "5d8fa3bbe5bf233e2089efd207413bce23e106b54535f36ce0e566c349d75812"
-"tinybvh-flat-node-bins.patch" = "2f612b89a89c8b5d163f17d0ed6e22d9b89d129857b87ab5de4e40aed48455ba"
+"tinybvh-failed-split-leaf.patch" = "0ead4e366ac901285906fded35287b2964618d82aa2f922bce85d3e424849b73"
+"tinybvh-flat-node-bins.patch" = "eea37c806110dbaaddb43ea7af86e9cf7ee1fe63845ab26503e92cafcfc94b97"
+"tinybvh-leaf-at-stack-depth.patch" = "69dbfb9cfb4a01bd4cc59e89d23e979096ba15c40afda5c395f8fbd63104ef05"
 
 [upstream.vulkan_headers]
 repo = "KhronosGroup/Vulkan-Headers"

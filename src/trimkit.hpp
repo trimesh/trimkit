@@ -309,6 +309,11 @@ void in_blocks(std::size_t count, const Body& body) {
 // the one lock there is (parallel.hpp)
 using parallel::Exclusively;
 
+// what checked builds (TRIMKIT_CHECKED: every sanitized build and fuzzer)
+// check, ending the process on a promise not kept (parallel.hpp)
+using parallel::CHECKED;
+using parallel::checked;
+
 // For a library that keeps scratch per thread (xatlas): every thread running
 // the items of any one call on the pool has its own index below thread_slots()
 inline std::uint32_t thread_slots() { return parallel::thread_slots(); }

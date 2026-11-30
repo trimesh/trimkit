@@ -91,6 +91,23 @@ std::unique_ptr<MeshBvh> built_bvh(const Build& build) {
     build(*bvh);
     bvh->context.free(bvh->fragment, bvh->context.userdata);
     bvh->fragment = nullptr;
+    // tinybvh's traversals push onto a stack of TINYBVH_STACK_SIZE nodes that
+    // nothing checks, so a vendored patch has its builders make a leaf there
+    // (vendor/patches/tinybvh-leaf-at-stack-depth.patch). Checked builds walk
+    // every node, each with how many nodes its path from the root holds
+    std::vector<std::pair<std::uint64_t, std::size_t>> unvisited;
+    if (trimkit::CHECKED) {
+        unvisited.emplace_back(0, 1);
+    }
+    while (!unvisited.empty()) {
+        const auto [index, depth] = unvisited.back();
+        unvisited.pop_back();
+        trimkit::checked(depth <= TINYBVH_STACK_SIZE, "no BVH is deeper than tinybvh's traversal stack");
+        if (!bvh->bvhNode[index].isLeaf()) {
+            unvisited.emplace_back(bvh->bvhNode[index].leftFirst, depth + 1);
+            unvisited.emplace_back(bvh->bvhNode[index].leftFirst + 1, depth + 1);
+        }
+    }
     return bvh;
 }
 

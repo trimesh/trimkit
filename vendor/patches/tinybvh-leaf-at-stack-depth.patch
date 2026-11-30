@@ -1,0 +1,93 @@
+kind: fix
+upstream: not yet reported to tinybvh.
+
+Every traversal (Intersect, IsOccluded, and their forms over a TLAS) walks
+with `BVHNode* stack[TINYBVH_STACK_SIZE]`, 128 nodes, and pushes the farther
+child onto it with no bound: a ray writes past it once a path has 129 nodes
+that are not leaves and the ray hits the farther child at each. Nothing in
+the builders bounds a path. The reference builder (Build: trimkit's meshes
+under 100,000 triangles, its box trees and every top level, whose boxes the
+caller places) stops only when 128 right children are pending, which a chain
+that goes on to the right never has. BuildHQ (from 100,000 triangles) has no
+bound that way either, and the other way, with 128 right children pending,
+calls its fatal error, "task stack overflow; tree too deep", for a mesh that
+is as valid as any.
+
+Both builders now make a leaf of a node 127 below the root rather than split
+it. No path holds more than 128 nodes, so a traversal pushes at most 127,
+and BuildHQ never has 128 tasks pending. Nothing is refused: that leaf holds
+whatever was left. Build has no depth to compare (its `depth` counts spawned
+tasks), so it keeps each node's beside its pending task. Its threaded form,
+which trimkit compiles out (NO_THREADED_BUILDS), starts each spawned subtree
+at 0 again: a fix upstream should hand the depth on.
+
+How a tree gets there: slivers along x that each start 2^-12 past the last
+and all end together, and one wide triangle past them. Binned by the middle
+of its box, only the first sliver falls short of the node's middle, the wide
+triangle keeps the rest's box as large as the node's, and Build takes that
+split at every level: 131 triangles, 131 levels. BuildHQ takes it too once
+the wide triangle is 100,000 in one box, where a sliver less saves more than
+the step costs.
+
+Reproduced 2026-11-30 with clang -fsanitize=address, Build on those 131
+triangles and one ray along x from past the wide one:
+  pristine:  AddressSanitizer: stack-buffer-overflow, WRITE of size 8 in
+             BVH<double, unsigned long>::IntersectOctant<false, true, true>,
+             tiny_bvh_base.h:4130
+  patched:   128 levels, and the ray hits the wide triangle
+and in the extension as released, with 1,000 slivers:
+  unpatched: tests/test_bvh.py::test_tree_no_deeper_than_its_walks_stack
+             ends the process ("*** stack smashing detected ***" or SIGSEGV)
+             as one mesh, as a top level, and as 100,000 triangles; mirrored,
+             the 100,000 raise "task stack overflow; tree too deep"
+  patched:   each ray crosses every triangle, in order
+Covered by: that test, and src/bvh.cpp's `built_bvh`, which in checked builds
+(every sanitized run and fuzzer) walks each tree it builds.
+
+--- a/tiny_bvh_base.h
++++ b/tiny_bvh_base.h
+@@ -2528,6 +2528,10 @@
+ 	if (depth == 0) threadedBuild = UseThreads( triCount ), StartNodeCounter();
+ 	// subdivide root node recursively
+ 	Index task[TINYBVH_STACK_SIZE], taskCount = 0;
++	//// TRIMKIT PATCH: fix.leaf-at-stack-depth
++	// each node's depth, kept beside its task
++	uint32_t taskDepth[TINYBVH_STACK_SIZE], nodeDepth = 0;
++	//// TRIMKIT END PATCH
+ 	BVHNode& root = bvhNode[0];
+ 	Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-20f;
+ 	Vec3 bestLMin( 0 ), bestLMax( 0 ), bestRMin( 0 ), bestRMax( 0 );
+@@ -2617,6 +2621,11 @@
+ 			// create child nodes
+ 			Index leftCount = src - node.leftFirst, rightCount = node.triCount - leftCount;
+ 			if (leftCount == 0 || rightCount == 0 || taskCount == BVH_NUM_ELEMS( task )) break; // should not happen.
++			//// TRIMKIT PATCH: fix.leaf-at-stack-depth
++			// a leaf where a traversal's stack ends
++			if (nodeDepth == TINYBVH_STACK_SIZE - 1) break;
++			taskDepth[taskCount] = ++nodeDepth;
++			//// TRIMKIT END PATCH
+ 			const Index n = AllocNodePair();
+ 			bvhNode[n].aabbMin = bestLMin, bvhNode[n].aabbMax = bestLMax;
+ 			bvhNode[n].leftFirst = node.leftFirst, bvhNode[n].triCount = leftCount;
+@@ -2639,6 +2648,10 @@
+ 		}
+ 		// fetch subdivision task from stack
+ 		if (taskCount == 0) break; else nodeIdx = task[--taskCount];
++		//// TRIMKIT PATCH: fix.leaf-at-stack-depth
++		// the fetched node's depth
++		nodeDepth = taskDepth[taskCount];
++		//// TRIMKIT END PATCH
+ 	}
+ 	// all done.
+ 	if (depth == 0)
+@@ -3195,6 +3208,10 @@
+ 			// fetch node to subdivide
+ 			BVHNode& node = bvhNode[nodeIdx];
+ 			if (node.triCount == 1 || node.triCount <= (Index)hqLeafPrims) { FinalizeLeaf( node ); break; }
++			//// TRIMKIT PATCH: fix.leaf-at-stack-depth
++			// a leaf where a traversal's stack ends
++			if (depth == TINYBVH_STACK_SIZE - 1) { FinalizeLeaf( node ); break; }
++			//// TRIMKIT END PATCH
+ 			Index A = sliceStart, B = sliceEnd;
+ 			if (node.triCount <= (Index)HQ_EXACT_PRIMS)
+ 			{

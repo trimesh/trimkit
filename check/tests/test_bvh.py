@@ -232,6 +232,53 @@ def test_failed_spatial_split_keeps_its_faces():
     assert np.array_equal(faces_hit, np.arange(len(pages), dtype=np.int64))
 
 
+@pytest.mark.parametrize("side", [1.0, -1.0])
+def test_tree_no_deeper_than_its_walks_stack(side):
+    # tinybvh walks a tree with a stack of 128 nodes that nothing checks, and
+    # its builders split as deep as the faces let them: a ray wrote past that
+    # stack, and the spatial-split builder refused the mirrored mesh as too
+    # deep, until a vendored patch made the node at that depth a leaf. Every
+    # split here takes one sliver off the rest: each starts 2^-12 past the
+    # last along x and all end together, so only the first's middle is short
+    # of the node's, and a wide triangle past them keeps the rest's box large.
+    # A thousand, so the stack is overrun by enough to fail unsanitized too
+    count, thin, end = 1000, 2.0**-20, 1 - 2.0**-13
+    start = np.arange(1.0, count + 2) * 2.0**-12
+    corners = np.array([(0, -1, -1), (1, 1, -1), (1, -1, 1)], dtype=float)
+    triangle = corners, np.arange(3, dtype=np.int64)[None]
+    # the triangle placed as each sliver, and last as the wide one
+    placed = np.tile(np.eye(4), (count + 1, 1, 1))
+    placed[:, 0, 0], placed[:, 1, 1], placed[:, 2, 2] = side * (end - start), thin, thin
+    placed[-1, [0, 1, 2], [0, 1, 2]] = side * (1 - start[-1]), 1, 1
+    placed[:, 0, 3] = side * start
+    index = np.zeros(count + 1, dtype=np.int64)
+    # along x through every one of them, from past the wide one and back
+    origins = np.array([(2 * side, -thin / 2, -thin / 2), (-side, -thin / 2, -thin / 2)])
+    directions = np.array([(-side, 0, 0), (side, 0, 0)], dtype=float)
+    crossed = np.concatenate([np.arange(count, -1, -1, dtype=np.int64), np.arange(count + 1, dtype=np.int64)])
+
+    # a top level over the instances, then one mesh of them
+    scene = ray_scene([triangle], placed, index)
+    assert np.array_equal(scene.intersect(origins, directions, placed, index)[1], crossed)
+    assert scene.intersect_any(origins, directions, placed, index).all()
+    vertices, faces, _ = flatten([triangle], placed, index)
+    scene = scene_of(vertices, faces)
+    assert np.array_equal(scene.intersect(origins, directions)[2], crossed)
+    assert scene.intersect_any(origins, directions).all()
+
+    # over 100k triangles takes the spatial-split builder, where one wide
+    # triangle is not worth a split: 100k of them in one box, which no plane
+    # sorts, each a little behind the last, and one far off so that none of
+    # this overlaps enough of the whole to be cut instead
+    slivers, wide = vertices[:-3].reshape(-1, 3, 3), np.tile(vertices[-3:], (100_000, 1, 1))
+    wide[:, 2, 0] -= side * 2.0**-30 * np.arange(len(wide), dtype=float)
+    far = wide[:1] + np.array([1000 * side, 0, 0], dtype=float)
+    vertices = np.concatenate([slivers, wide, far]).reshape(-1, 3)
+    faces = np.arange(len(vertices), dtype=np.int64).reshape(-1, 3)
+    _, faces_hit, _ = first_hits(scene_of(vertices, faces), origins, directions)
+    assert np.array_equal(faces_hit, [count, 0])
+
+
 def _transforms(rng, k):
     # random rotations, non-uniform scales and translations
     out = np.tile(np.eye(4), (k, 1, 1))
