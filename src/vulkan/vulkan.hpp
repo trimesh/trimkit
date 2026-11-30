@@ -617,7 +617,8 @@ inline bool make_pipeline(const Device& device, const std::uint32_t* code, std::
 
 // What src/vulkan/trace.comp needs of a device beyond Vulkan 1.0's floor, or null:
 // double precision, a compute queue (which may carry transfers whether or not
-// it says so), and the bindings in one set (the floor is 4)
+// it says so), the bindings in one set (the floor is 4), and src/vulkan/layout.comp's
+// groups of LAYOUT_GROUP lanes (the floor is 128)
 inline const char* lacking(const VkPhysicalDeviceProperties& properties, const VkPhysicalDeviceFeatures& features,
                            const std::vector<VkQueueFamilyProperties>& queues, std::uint32_t* family) {
     if (features.shaderFloat64 != VK_TRUE) {
@@ -628,6 +629,10 @@ inline const char* lacking(const VkPhysicalDeviceProperties& properties, const V
     }
     if (properties.limits.maxPerStageDescriptorStorageBuffers < TRACE_BINDINGS) {
         return "too few storage buffers";
+    }
+    if (properties.limits.maxComputeWorkGroupInvocations < LAYOUT_GROUP ||
+        properties.limits.maxComputeWorkGroupSize[0] < LAYOUT_GROUP) {
+        return "compute groups too small";
     }
     for (std::uint32_t q = 0; q < queues.size(); q++) {
         if ((queues[q].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
