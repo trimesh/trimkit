@@ -2,7 +2,8 @@
 //
 // xatlas only reads float32 positions and uint32 indices, so the input is
 // converted first, then charting and packing run on the pool. The progress
-// callback polls the Stop and cancels on it.
+// callback polls the Stop and cancels on it. Its memory comes through the
+// allocation door, a call's blocks freed together however the call ends.
 
 #include "trimkit.hpp"
 
@@ -11,9 +12,113 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <forward_list>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
+
+// the allocation door's realloc and free (src/allocator.cpp; fuzz/xatlas.cpp
+// has its own, which refuses on purpose): nullptr for what doesn't fit
+extern "C" void* trimkit_door_resize(void* block, std::size_t bytes) noexcept;
+extern "C" void trimkit_door_release(void* block) noexcept;
+
+namespace {
+
+// One block xatlas holds: where it is now, or nullptr once freed, when the
+// cell waits in `next_spare` for the next block of the thread that freed it
+struct XatlasBlockCell {
+    void* block = nullptr;
+    XatlasBlockCell* next_spare = nullptr;
+};
+
+// ahead of each block xatlas is handed: its cell, in the room alignment takes
+struct alignas(std::max_align_t) XatlasBlockHeader {
+    XatlasBlockCell* cell;
+};
+
+// the cells one thread index made, and the freed ones it uses next (a cache
+// line each measured no faster, 2026-11-30)
+struct XatlasThreadCells {
+    std::forward_list<XatlasBlockCell> made;
+    XatlasBlockCell* spare = nullptr;
+};
+
+// Every block xatlas holds for one call of parametrize_mesh, all freed when
+// the call ends, which is the only teardown there is: xatlas isn't exception
+// safe, so when the door refuses a request mid-way (std::bad_alloc, thrown
+// through it) xatlas::Destroy would walk structures half built, and at 94 in
+// 100 allocations blocks are left that nothing of xatlas's still points at
+// (vendor/patches/xatlas-grow-then-size.patch, which makes the unwinding
+// itself safe). No lock: a thread touches only its own index's cells
+// (trimkit::thread_index, as xatlas's own scratch does) and the cell of a
+// block it holds, which another thread may have made, and no block is in
+// two threads' hands at once
+struct XatlasCallBlocks {
+    std::vector<XatlasThreadCells> threads = std::vector<XatlasThreadCells>(trimkit::thread_slots());
+    XatlasCallBlocks() = default;
+    XatlasCallBlocks(const XatlasCallBlocks&) = delete;
+    XatlasCallBlocks& operator=(const XatlasCallBlocks&) = delete;
+    ~XatlasCallBlocks() {
+        for (const XatlasThreadCells& thread : threads) {
+            for (const XatlasBlockCell& cell : thread.made) {
+                trimkit_door_release(cell.block);
+            }
+        }
+    }
+};
+
+// the call this thread is running xatlas for: its caller's thread, and each
+// pool thread while it runs one of the call's task ranges
+thread_local XatlasCallBlocks* blocks_of_call = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+// sets the thread's call for a scope, back to what it was after
+struct XatlasCallOnThread {
+    XatlasCallBlocks* before = blocks_of_call;
+    explicit XatlasCallOnThread(XatlasCallBlocks* call) { blocks_of_call = call; }
+    XatlasCallOnThread(const XatlasCallOnThread&) = delete;
+    XatlasCallOnThread& operator=(const XatlasCallOnThread&) = delete;
+    ~XatlasCallOnThread() { blocks_of_call = before; }
+};
+
+// xatlas's realloc (xatlas::SetAlloc): through the door, and std::bad_alloc
+// for what it refuses, as xatlas checks nothing it is handed. A new block
+// takes a spare cell, which a thread with none makes first, so a refusal
+// leaves nothing to undo; a block that moved keeps its cell
+void* resize_block(void* block, std::size_t bytes) {
+    XatlasThreadCells& mine = blocks_of_call->threads[trimkit::thread_index()];
+    void* held = nullptr;
+    if (block != nullptr) {
+        held = static_cast<unsigned char*>(block) - sizeof(XatlasBlockHeader);
+    } else if (mine.spare == nullptr) {
+        mine.spare = &mine.made.emplace_front();
+    }
+    void* grown = bytes > std::numeric_limits<std::size_t>::max() - sizeof(XatlasBlockHeader)
+                      ? nullptr
+                      : trimkit_door_resize(held, bytes + sizeof(XatlasBlockHeader));
+    if (grown == nullptr) {
+        throw std::bad_alloc();
+    }
+    if (block == nullptr) {
+        ::new (grown) XatlasBlockHeader{mine.spare};
+        mine.spare = mine.spare->next_spare;
+    }
+    static_cast<XatlasBlockHeader*>(grown)->cell->block = grown;
+    return static_cast<unsigned char*>(grown) + sizeof(XatlasBlockHeader);
+}
+
+// xatlas's free, never asked for nullptr: the block's cell is this thread's to use next
+void release_block(void* block) {
+    XatlasThreadCells& mine = blocks_of_call->threads[trimkit::thread_index()];
+    void* held = static_cast<unsigned char*>(block) - sizeof(XatlasBlockHeader);
+    XatlasBlockCell* cell = static_cast<XatlasBlockHeader*>(held)->cell;
+    cell->block = nullptr;
+    cell->next_spare = mine.spare;
+    mine.spare = cell;
+    trimkit_door_release(held);
+}
+
+}  // namespace
 
 // xatlas's task groups, on the one pool (vendor/patches/xatlas-one-pool.patch):
 // its tasks are coarse (a mesh, a group of charts, a chart), so every worker
@@ -25,11 +130,14 @@ void xatlas::TrimkitRunTasks(std::uint32_t count, void (*run)(void* context, std
     struct Tasks {
         void (*run)(void*, std::uint32_t, std::uint32_t);
         void* context;
-    } tasks{run, context};
+        XatlasCallBlocks* blocks;
+    } tasks{run, context, blocks_of_call};
     trimkit::run_ranges(
         count,
         [](void* each, std::size_t begin, std::size_t end) {
             const Tasks& group = *static_cast<const Tasks*>(each);
+            // what the tasks allocate is their call's, on whichever thread
+            const XatlasCallOnThread on_thread(group.blocks);
             group.run(group.context, static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(end));
         },
         &tasks);
@@ -81,15 +189,19 @@ void trimkit::parametrize_mesh(const double* vertices, std::size_t vertex_count,
 
     // xatlas prints its warnings (charts it couldn't parameterize, a run cut
     // short by a stop) to stdout through one global hook, and a library never
-    // writes to its caller's terminal: the hook cleared, once, before any atlas
-    static const bool QUIET = [] {
+    // writes to its caller's terminal: the hook cleared, once, before any atlas.
+    // Its allocator is one global hook too, libc's until set: ours, through the door
+    static const bool HOOKED = [] {
         xatlas::SetPrint(nullptr, false);
+        xatlas::SetAlloc(&resize_block, &release_block);
         return true;
     }();
-    (void)QUIET;
+    (void)HOOKED;
+    // the atlas and all xatlas makes for it are `blocks`', freed with it however
+    // this ends, a std::bad_alloc included: xatlas::Destroy is never called
+    XatlasCallBlocks blocks;
+    const XatlasCallOnThread on_thread(&blocks);
     xatlas::Atlas* atlas = xatlas::Create();
-    // freed however this block ends, a std::bad_alloc included
-    const std::unique_ptr<xatlas::Atlas, void (*)(xatlas::Atlas*)> owner(atlas, &xatlas::Destroy);
     XatlasProgress polled{stop};
     xatlas::SetProgressCallback(atlas, &progress, &polled);
     const xatlas::AddMeshError error = xatlas::AddMesh(atlas, mesh);

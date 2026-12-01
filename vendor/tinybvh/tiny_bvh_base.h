@@ -2528,6 +2528,10 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 	if (depth == 0) threadedBuild = UseThreads( triCount ), StartNodeCounter();
 	// subdivide root node recursively
 	Index task[TINYBVH_STACK_SIZE], taskCount = 0;
+	//// TRIMKIT PATCH: fix.leaf-at-stack-depth
+	// each node's depth, kept beside its task
+	uint32_t taskDepth[TINYBVH_STACK_SIZE], nodeDepth = 0;
+	//// TRIMKIT END PATCH
 	BVHNode& root = bvhNode[0];
 	Vec3 minDim = (root.aabbMax - root.aabbMin) * 1e-20f;
 	Vec3 bestLMin( 0 ), bestLMax( 0 ), bestRMin( 0 ), bestRMax( 0 );
@@ -2617,6 +2621,11 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 			// create child nodes
 			Index leftCount = src - node.leftFirst, rightCount = node.triCount - leftCount;
 			if (leftCount == 0 || rightCount == 0 || taskCount == BVH_NUM_ELEMS( task )) break; // should not happen.
+			//// TRIMKIT PATCH: fix.leaf-at-stack-depth
+			// a leaf where a traversal's stack ends
+			if (nodeDepth == TINYBVH_STACK_SIZE - 1) break;
+			taskDepth[taskCount] = ++nodeDepth;
+			//// TRIMKIT END PATCH
 			const Index n = AllocNodePair();
 			bvhNode[n].aabbMin = bestLMin, bvhNode[n].aabbMax = bestLMax;
 			bvhNode[n].leftFirst = node.leftFirst, bvhNode[n].triCount = leftCount;
@@ -2639,6 +2648,10 @@ TEMPLATED void BVH<Float, Index>::Build( Index nodeIdx, uint32_t depth )
 		}
 		// fetch subdivision task from stack
 		if (taskCount == 0) break; else nodeIdx = task[--taskCount];
+		//// TRIMKIT PATCH: fix.leaf-at-stack-depth
+		// the fetched node's depth
+		nodeDepth = taskDepth[taskCount];
+		//// TRIMKIT END PATCH
 	}
 	// all done.
 	if (depth == 0)
@@ -3195,6 +3208,10 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 			// fetch node to subdivide
 			BVHNode& node = bvhNode[nodeIdx];
 			if (node.triCount == 1 || node.triCount <= (Index)hqLeafPrims) { FinalizeLeaf( node ); break; }
+			//// TRIMKIT PATCH: fix.leaf-at-stack-depth
+			// a leaf where a traversal's stack ends
+			if (depth == TINYBVH_STACK_SIZE - 1) { FinalizeLeaf( node ); break; }
+			//// TRIMKIT END PATCH
 			Index A = sliceStart, B = sliceEnd;
 			if (node.triCount <= (Index)HQ_EXACT_PRIMS)
 			{
@@ -3213,8 +3230,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 				BinBox binBox[3][MAXHQBINS];
 				Index count[3][MAXHQBINS];
 				//// TRIMKIT PATCH: fix.flat-node-bins
-				// trimkit (vendor/patches/tinybvh-flat-node-bins.patch): no bins on an axis the node
-				// is flat on, as the plain builder does; otherwise 0 * inf = NaN is cast to int
+				// no bins on an axis the node is flat on, as the plain builder does (0 * inf = NaN cast to int)
 				const Vec3 extent3 = node.aabbMax - node.aabbMin;
 				const Vec3 rpd3 = Vec3(
 					extent3.x > minDim.x ? ((Float)binCount / extent3.x) : 0,
@@ -3405,9 +3421,7 @@ TEMPLATED void BVH<Float, Index>::BuildHQTask( Index nodeIdx, uint32_t depth, In
 			{
 				// spatial split failed. We shouldn't get here, but we do sometimes..
 				//// TRIMKIT PATCH: fix.failed-split-leaf
-				// trimkit (vendor/patches/tinybvh-failed-split-leaf.patch): the copy back above moved
-				// the fragments to the one side that got them all, so the leaf starts there: left
-				// where they had been, it lost faces and read slots this split never wrote
+				// the copy back above moved the fragments to the side that got them all: the leaf starts there
 				node.leftFirst = leftCount == 0 ? B : sliceStart;
 				//// TRIMKIT END PATCH
 				FinalizeLeaf( node );

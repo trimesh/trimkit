@@ -1,6 +1,6 @@
 kind: fix
 
-upstream: not yet reported to meshoptimizer.
+upstream: not yet reported to meshoptimizer (master 2111560a8 still has it).
 
 meshopt_encodeIndexSequence picks its baseline from the magnitude of the
 index's delta, taken as `cd < 0 ? -cd : cd` on an int: when two indices are
@@ -18,7 +18,7 @@ checks (builder.ignorelist), so only a build without that list reports it.
 
 --- a/src/indexcodec.cpp
 +++ b/src/indexcodec.cpp
-@@ -607,7 +607,10 @@
+@@ -612,7 +612,10 @@
  		// we want the encoded delta to fit into one byte (7 bits), but 2 bits are used for sign and baseline index
  		// for now we immediately switch the baseline when delta grows too large - this can be adjusted arbitrarily
  		int cd = int(index - last[current]);

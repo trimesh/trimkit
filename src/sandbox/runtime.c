@@ -31,12 +31,12 @@
 #endif
 
 void* trimkit_guest_calloc(size_t count, size_t size);
-void* trimkit_guest_resize(void* block, size_t bytes);
-void trimkit_guest_release(void* block);
+void* trimkit_door_resize(void* block, size_t bytes);
+void trimkit_door_release(void* block);
 
 #define calloc trimkit_guest_calloc
-#define realloc trimkit_guest_resize
-#define free trimkit_guest_release
+#define realloc trimkit_door_resize
+#define free trimkit_door_release
 
 #include "wasm-rt-impl.c"
 #include "wasm-rt-mem-impl.c"
@@ -47,9 +47,11 @@ void trimkit_guest_release(void* block);
 
 /* the one way the runtime may run in Python's process: memory from the door,
  * every access checked in code, and the call stack counted, so no signal
- * handler, guard page or segment register is ever touched */
+ * handler, guard page or segment register is ever touched. Which is also why
+ * nothing calls wasm_rt_init or wasm_rt_init_thread: under this configuration
+ * they set nothing up */
 #if WASM_RT_USE_MMAP || !WASM_RT_MEMCHECK_BOUNDS_CHECK || !WASM_RT_STACK_DEPTH_COUNT || \
-    WASM_RT_INSTALL_SIGNAL_HANDLER || WASM_RT_USE_SEGUE
+    WASM_RT_STACK_EXHAUSTION_HANDLER || WASM_RT_INSTALL_SIGNAL_HANDLER || WASM_RT_USE_SEGUE
 #error "the guest's runtime must check bounds and count its stack (trimkit.toml, [upstream.wabt.defines])"
 #endif
 

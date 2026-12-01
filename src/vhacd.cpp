@@ -21,6 +21,13 @@
 #include <memory>
 #include <vector>
 
+// V-HACD's fan-outs on the one pool: a body over [0, count), every item once,
+// an exception a worker's range threw rethrown here, on V-HACD's thread
+void VHACD::TrimkitParallelFor(std::size_t count, void (*body)(void* context, std::size_t begin, std::size_t end),
+                               void* context) {
+    trimkit::run_ranges(count, body, context);
+}
+
 namespace {
 
 // cancel the decomposition from V-HACD's progress updates once `stop` says to
@@ -38,13 +45,6 @@ private:
     VHACD::IVHACD* vhacd_;
     trimkit::parallel::Stop stop_;
 };
-
-// V-HACD's fan-outs on the one pool: a body over [0, count), every item once,
-// an exception a worker's range threw rethrown here, on V-HACD's thread
-void parallel_for(void* /*unused*/, std::size_t count, void (*body)(void* context, std::size_t begin, std::size_t end),
-                  void* context) {
-    trimkit::run_ranges(count, body, context);
-}
 
 // releases a V-HACD instance however the decomposition ends
 struct Release {
@@ -82,7 +82,6 @@ std::vector<trimkit::ConvexHullMesh> trimkit::decompose_mesh(const double* verti
     }
     // everything else stays V-HACD's own default
     VHACD::IVHACD::Parameters parameters;
-    parameters.m_parallelFor = &parallel_for;
     parameters.m_maxConvexHulls = static_cast<std::uint32_t>(maximum_hulls);
     // its hull builder reads this limit as an int, negative from 2^31 up, which
     // it then takes for a tetrahedron: no hull has 2^31 vertices, so cap it there
@@ -95,7 +94,9 @@ std::vector<trimkit::ConvexHullMesh> trimkit::decompose_mesh(const double* verti
     parameters.m_callback = &progress;
     // false only once Progress cancelled it, with no hulls: a Ctrl-C after its
     // last progress report leaves it whole, and Python raises it on return
-    if (!vhacd->Compute(vertices, static_cast<std::uint32_t>(vertex_count), triangles.data(),
+    std::vector<double> checked;
+    trimkit::append_checked(vertices, 3 * vertex_count, &checked);
+    if (!vhacd->Compute(checked.data(), static_cast<std::uint32_t>(vertex_count), triangles.data(),
                         static_cast<std::uint32_t>(triangles.size() / 3), parameters)) {
         throw Stopped{};
     }

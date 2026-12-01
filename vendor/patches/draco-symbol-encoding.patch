@@ -54,6 +54,11 @@ Why nobody hits these: draco's usual settings put positions at 11 to 14 bits and
 everything else lower, so symbols stay far below the 18 bits where this starts.
 glTF's attribute types are 8 and 16 bit integers and floats.
 
+A 32-bit symbol is reachable through trimkit too: float32 values a few
+denormals apart quantize through an infinite inverse step (found by Atheris
+2026-11-30). src/sandbox/draco.cpp now stores such an attribute losslessly,
+but these two one-line hunks stay, as reasoning once called them unreachable.
+
 Covered by: tests/test_draco.py and fuzz/draco_roundtrip.cpp.
 
 --- a/src/draco/compression/entropy/symbol_encoding.cc

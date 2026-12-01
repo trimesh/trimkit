@@ -31,10 +31,7 @@
 #define DRACO_LOGE printf
 #endif
 
-//// TRIMKIT PATCH: perf.no-iostream
-// <iostream> was here, unused: it starts cout and every locale facet in
-// each process that links this, and a static link carries ~400 KB of them
-//// TRIMKIT END PATCH
+#include <iostream>
 namespace draco {
 
 #ifndef FALLTHROUGH_INTENDED

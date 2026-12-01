@@ -9,6 +9,7 @@
 #include "sandbox/draco.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -94,6 +95,20 @@ std::size_t count_beyond(const T* values, std::size_t count, double limit, T* co
         beyond += !(static_cast<double>(std::abs(value)) <= limit) ? 1U : 0U;
     }
     return beyond;
+}
+
+// `count` values of an input array `read` checked (numpy.hpp), appended to
+// `out` and checked again as they are copied: another thread may write the
+// caller's array once the GIL is released, and a library reading a value past
+// the bound (a NaN cast to an index) is undefined behaviour, so a library
+// reads only this copy
+inline void append_checked(const double* values, std::size_t count, std::vector<double>* out) {
+    const std::size_t at = out->size();
+    out->resize(at + count);
+    if (count_beyond(values, count, COORDINATE_LIMIT, out->data() + at) != 0) {
+        refuse(std::string("an input array was written during the call: it must stay finite and within ") +
+               COORDINATE_LIMIT_TEXT);
+    }
 }
 
 // An output element left unwritten when allocated: for an output whose every
@@ -191,6 +206,11 @@ inline std::vector<float> float32_positions(const double* values, std::size_t co
     *scale = half_extent > 0.0 ? std::ldexp(1.0, -exponent) : 1.0;
     for (std::size_t i = 0; i < 3 * count; i++) {
         positions[i] = static_cast<float>((values[i] - center[i % 3]) * *scale);
+    }
+    // every position within [-1, 1] if `values` held still: a value another
+    // thread wrote between the two reads may not be, and is refused
+    if (count_beyond(positions.data(), positions.size(), 1.0, static_cast<float*>(nullptr)) != 0) {
+        refuse("an input array was written during the call");
     }
     return positions;
 }
@@ -308,6 +328,15 @@ void in_blocks(std::size_t count, const Body& body) {
 
 // the one lock there is (parallel.hpp)
 using parallel::Exclusively;
+
+// the schedule every call takes (parallel.hpp, `schedule`): for the tests alone
+using parallel::SERIAL_SCHEDULE;
+using parallel::set_schedule;
+
+// what checked builds (TRIMKIT_CHECKED: every sanitized build and fuzzer)
+// check, ending the process on a promise not kept (parallel.hpp)
+using parallel::CHECKED;
+using parallel::checked;
 
 // For a library that keeps scratch per thread (xatlas): every thread running
 // the items of any one call on the pool has its own index below thread_slots()
@@ -529,6 +558,16 @@ struct CollisionRow {
     double points[6];
     double normal[3];
 };
+// Whether two triangles share a point, each three corners (x, y, z) in one
+// frame, by separating axes: two convex shapes are apart exactly when their
+// corners project to intervals that don't meet along some direction, and for
+// two triangles 17 are enough: each one's normal, each edge of one crossed
+// with each edge of the other, and each edge crossed with its own triangle's
+// normal. A triangle without area has no normal and parallel edges, so
+// between two of those every direction is zero and nothing tells them apart:
+// only for two with area. `collides` asks it of the triangles two meshes'
+// hierarchies bring together, and check/fuzz/collision.cpp of every pair
+bool triangles_share_a_point(const std::array<const double*, 3>& first, const std::array<const double*, 3>& second);
 class CollisionMesh;  // one mesh's hierarchy and convex shape, collision.cpp's own
 class CollisionMeshes {
 public:

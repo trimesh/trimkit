@@ -1,27 +1,22 @@
-// Property: for two small triangle meshes in any rigid poses, coal's
-// bounding-volume traversal, called as src/collision.cpp calls it, agrees
-// with testing every pair of triangles with the same leaf tests (its
+// Property: for two small triangle meshes in any rigid poses,
+// `trimkit.CollisionScene` (src/collision.cpp), given them as two instances
+// in those poses, agrees with testing every pair of their triangles with
+// the tests its walk of the two hierarchies makes at its leaves (the
 // closed-form overlap for two triangles with area, else the exact triangle
-// distance, as vendor/coal's patched leafCollides tests them): it
-// never reports a collision they don't, and misses none they find but a
-// contact at zero distance, where bounding-volume rounding may fall either
-// way; and it finds the same minimum distance. A bounding volume that
-// didn't contain its triangles, or a pruning test that wasn't conservative,
-// would differ. And `trimkit.CollisionScene` (src/collision.cpp), given the
-// same two meshes as two instances in those poses, collides and measures
-// them exactly as the oracle allows the traversal to: what users run,
-// culls, warm starts and upper bounds included.
+// distance, as `collide_triangles` tests them): it never reports a
+// collision they don't, and misses none they find but a contact at zero
+// distance, where bounding-volume rounding may fall either way; and it
+// finds the same minimum distance. A bounding volume that didn't contain
+// its triangles, or a pruning test that wasn't conservative, would differ.
+// It is what users run: culls and upper bounds included.
 #include "../../src/trimkit.hpp"
 
 #include <fuzzer/FuzzedDataProvider.h>
 
-#include <coal/BVH/BVH_model.h>
 #include <coal/collision_data.h>
-#include <coal/internal/shape_shape_func.h>
-#include <coal/internal/traversal_node_bvhs.h>
-#include <coal/internal/traversal_node_setup.h>
-#include <coal/narrowphase/narrowphase.h>
-#include <collision_node.h>
+#include <coal/data_types.h>
+#include <coal/internal/intersect.h>
+#include <coal/math/transform.h>
 
 #include <algorithm>
 #include <cmath>
@@ -34,12 +29,9 @@
 
 namespace {
 
-using Model = coal::BVHModel<coal::OBBRSS>;
-
 struct Mesh {
     std::vector<coal::Vec3s> vertices;
     std::vector<coal::Triangle32> faces;
-    Model model;
 };
 
 void read_mesh(FuzzedDataProvider& input, Mesh& mesh) {
@@ -57,9 +49,6 @@ void read_mesh(FuzzedDataProvider& input, Mesh& mesh) {
                                 input.ConsumeIntegralInRange<std::uint32_t>(0, vertex_count - 1),
                                 input.ConsumeIntegralInRange<std::uint32_t>(0, vertex_count - 1));
     }
-    mesh.model.beginModel(face_count, vertex_count);
-    mesh.model.addSubModel(mesh.vertices, mesh.faces);
-    mesh.model.endModel();
 }
 
 // a rigid transform from a fuzzed quaternion and translation
@@ -89,17 +78,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const coal::Transform3s first_pose = read_pose(input);
     const coal::Transform3s second_pose = read_pose(input);
 
-    // the distance traversal, and the least distance over every pair of
-    // triangles measured as its leaves measure them: in the first mesh's
-    // frame, the second's carried there by the node's relative transform.
+    // the least distance over every pair of triangles, measured as the
+    // walk's leaves measure them: in the first mesh's frame, the second's
+    // carried there by its pose in that frame, computed as the walk does.
     // The exact triangle distance is ill-conditioned for triangles without
     // area, so any other frame can differ from the leaves' by ~1e-6
-    const coal::DistanceRequest distance_request;
-    coal::DistanceResult distance_result;
-    coal::MeshDistanceTraversalNodeOBBRSS distance_node;
-    coal::initialize(distance_node, first.model, first_pose, second.model, second_pose, distance_request,
-                     distance_result);
-    coal::distance(&distance_node);
+    const coal::Matrix3s rotation = first_pose.getRotation().transpose() * second_pose.getRotation();
+    const coal::Vec3s translation =
+        first_pose.getRotation().transpose() * (second_pose.getTranslation() - first_pose.getTranslation());
     double least = std::numeric_limits<double>::infinity();
     double least_in_scene = std::numeric_limits<double>::infinity();
     // whether the closest pair has a triangle without area: see below
@@ -114,14 +100,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             const coal::Vec3s s[3] = {first.vertices[a[0]], first.vertices[a[1]], first.vertices[a[2]]};
             coal::Vec3s t[3];
             for (std::size_t corner = 0; corner < 3; corner++) {
-                t[corner] = (distance_node.RT._R() * second.vertices[b[corner]]) + distance_node.RT._T();
+                t[corner] = (rotation * second.vertices[b[corner]]) + translation;
             }
             const double pair = std::sqrt(coal::TriangleDistance::sqrTriDistance(s, t, p, q));
             if (pair < least) {
                 least = pair;
                 least_degenerate = !has_area(s[0], s[1], s[2]) || !has_area(t[0], t[1], t[2]);
             }
-            // and in the scene's, where the collision leaves' GJK measures
+            // and in the scene's
             const coal::Vec3s ws[3] = {first_pose.transform(s[0]), first_pose.transform(s[1]),
                                        first_pose.transform(s[2])};
             const coal::Vec3s wt[3] = {second_pose.transform(second.vertices[b[0]]),
@@ -130,35 +116,36 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             least_in_scene = std::min(least_in_scene, std::sqrt(coal::TriangleDistance::sqrTriDistance(ws, wt, p, q)));
         }
     }
-    // the collision traversal measures in that frame too, but its oracle's
-    // GJK runs in the scene's: rounding, ~1e-16 for coordinates near 1 in
-    // squared distances, which a square root makes ~1e-8 near contact
+    // the walk measures in the first's frame too, but how deep two triangles
+    // reach is measured in the scene's: rounding, ~1e-16 for coordinates
+    // near 1 in squared distances, which a square root makes ~1e-8 near contact
     constexpr double ROUNDING = 1e-7;
 
-    // collision, through the traversal and through every pair of triangles
+    // collision, through every pair of triangles by the leaves' own tests,
+    // on the triangles as the walk places them: the closed-form overlap for
+    // two triangles with area, on the second mesh's carried into the first's
+    // frame (so the arithmetic is the walk's exactly), else the exact
+    // triangle distance there, as a leaf measures a pair without area. Not
+    // GJK in the scene's frame, whose tolerance (1e-6) signed a point 5e-7
+    // from a sliver as 5e-7 inside it, which exact arithmetic says it isn't
     const coal::CollisionRequest collision_request(coal::NO_REQUEST, 1);
-    coal::CollisionResult collision_result;
-    coal::MeshCollisionTraversalNodeOBBRSS collision_node(collision_request);
-    coal::initialize(collision_node, first.model, first_pose, second.model, second_pose, collision_result);
-    coal::collide(&collision_node, collision_request, collision_result);
-    // the leaf's own tests, on the triangles as the traversal places them:
-    // the closed-form overlap for two triangles with area, on the second
-    // mesh's carried into the first's frame by the node's relative transform
-    // (so the arithmetic is the traversal's exactly), else the exact triangle
-    // distance there, as the leaf measures a pair without area. Not GJK in
-    // the scene's frame, whose tolerance (1e-6) signed a point 5e-7 from a
-    // sliver as 5e-7 inside it, which exact arithmetic says it isn't
     bool any_touch = false;
-    // how deep the deepest touching pair interpenetrates, by EPA: a miss is
-    // only allowed when every touching pair merely touches
+    // how deep the deepest touching pair interpenetrates, in closed form:
+    // how far the second triangle reaches below the first's plane in the
+    // scene's frame, or nothing for two the exact distance finds apart there.
+    // A miss is only allowed when every touching pair merely touches
     double deepest = 0.0;
-    auto depth = [&](const coal::TriangleP& one, const coal::TriangleP& two) {
-        coal::GJKSolver signed_solver;
+    auto depth = [&](const coal::Vec3s& p0, const coal::Vec3s& p1, const coal::Vec3s& p2, const coal::Vec3s& q0,
+                     const coal::Vec3s& q1, const coal::Vec3s& q2) {
+        const coal::Vec3s one[3] = {first_pose.transform(p0), first_pose.transform(p1), first_pose.transform(p2)};
+        const coal::Vec3s two[3] = {second_pose.transform(q0), second_pose.transform(q1), second_pose.transform(q2)};
         coal::Vec3s w1;
         coal::Vec3s w2;
-        coal::Vec3s normal;
-        return -coal::internal::ShapeShapeDistance<coal::TriangleP, coal::TriangleP>(
-            &one, first_pose, &two, second_pose, &signed_solver, true, w1, w2, normal);
+        if (coal::TriangleDistance::sqrTriDistance(one, two, w1, w2) > 0) {
+            return 0.0;
+        }
+        const coal::Vec3s normal = (one[1] - one[0]).cross(one[2] - one[0]).normalized();
+        return std::max({(one[0] - two[0]).dot(normal), (one[0] - two[1]).dot(normal), (one[0] - two[2]).dot(normal)});
     };
     for (const coal::Triangle32& a : first.faces) {
         for (const coal::Triangle32& b : second.faces) {
@@ -173,34 +160,30 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             if (both_have_area) {
                 coal::Vec3s q[3];
                 for (std::size_t corner = 0; corner < 3; corner++) {
-                    q[corner] = (collision_node.RT._R() * second.vertices[b[corner]]) + collision_node.RT._T();
+                    q[corner] = (rotation * second.vertices[b[corner]]) + translation;
                 }
-                coal::Scalar bound = 0;
-                if (coal::internal::triangleTriangleOverlap(p0, p1, p2, q[0], q[1], q[2], bound)) {
+                if (trimkit::triangles_share_a_point({p0.data(), p1.data(), p2.data()},
+                                                     {q[0].data(), q[1].data(), q[2].data()})) {
                     any_touch = true;
-                    deepest = std::max(deepest, depth(coal::TriangleP(p0, p1, p2), coal::TriangleP(q0, q1, q2)));
+                    deepest = std::max(deepest, depth(p0, p1, p2, q0, q1, q2));
                 }
                 continue;
             }
             coal::Vec3s w1;
             coal::Vec3s w2;
-            const double distance = std::sqrt(coal::TriangleDistance::sqrTriDistance(
-                p0, p1, p2, q0, q1, q2, collision_node.RT._R(), collision_node.RT._T(), w1, w2));
+            const double distance = std::sqrt(
+                coal::TriangleDistance::sqrTriDistance(p0, p1, p2, q0, q1, q2, rotation, translation, w1, w2));
             if (distance <= collision_request.collision_distance_threshold) {
                 any_touch = true;
-                deepest = std::max(deepest, depth(coal::TriangleP(p0, p1, p2), coal::TriangleP(q0, q1, q2)));
+                deepest = std::max(deepest, depth(p0, p1, p2, q0, q1, q2));
             }
         }
     }
     // the two may differ only where the meshes touch to within rounding, and
-    // the traversal may never miss two triangles that truly interpenetrate
+    // the walk may never miss two triangles that truly interpenetrate
     const bool touching = std::min(least, least_in_scene) <= ROUNDING;
-    if (collision_result.isCollision() != any_touch && (!touching || deepest > ROUNDING)) {
-        __builtin_trap();
-    }
 
-    // the unit, as a scene of the two meshes placed by these poses: the same
-    // allowance for a collision, and for a distance
+    // the unit, as a scene of the two meshes placed by these poses
     std::vector<std::uint32_t> first_faces;
     std::vector<std::uint32_t> second_faces;
     std::vector<double> first_vertices;
@@ -238,16 +221,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         __builtin_trap();
     }
 
-    // The traversal measures each leaf exactly as above, so it differs only
-    // by pruning a closer pair. It does, by up to ~1e-5, when the closest pair
+    // The walk measures each leaf exactly as above, so it differs only by
+    // pruning a closer pair. It does, by up to ~1e-5, when the closest pair
     // has a triangle without area (a segment or a point): 5.5e-6 for two
-    // such triangles touching, the same on coal devel without our patch
-    // (vendor/patches/coal-bvh-bvh-performance.patch). Collision is unaffected
+    // such triangles touching, as coal's own traversal of them does. The
+    // input, as `LLVMFuzzerTestOneInput` reads it, in hex:
+    //   0a010129000104000000ef0000000000000000002e08000000000000000000000000001b
+    //   000000000000000000000029000104000000ef00000000000000d4d4d4d400002e000000
+    //   0000000000000000000000000000003a00
+    // Collision is unaffected. So within that, or touching where the oracle is
     constexpr double DEGENERATE = 1e-5;
-    if (std::abs(distance_result.min_distance - least) > (least_degenerate ? DEGENERATE : ROUNDING)) {
-        __builtin_trap();
-    }
-    // and the scene's, within the same, or touching where the oracle is
     const double unit_distance = trimkit::elements(measured)[0].distance;
     if (std::abs(unit_distance - least) > (least_degenerate ? DEGENERATE : ROUNDING) &&
         !(touching && unit_distance <= ROUNDING)) {

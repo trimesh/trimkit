@@ -223,6 +223,26 @@ def test_filters_decode_to_their_values(flt, stride, dtype, given, wanted):
 
 
 @meshopt_skip
+def test_a_malformed_quaternion_w_decodes_as_its_low_bits():
+    # found by fuzz/meshoptimizer_codec.cpp: a quaternion's w is its scale and,
+    # in its low 2 bits, which component was dropped. The SIMD paths shifted a
+    # negative w left to rotate by those bits, undefined in C++17, which the
+    # sanitized builds report since vendored code is no longer exempt from
+    # shift checks; every row decodes as the one alone does
+    row = [100, -200, 300, -10795]
+
+    def decoded(rows):
+        packed = np.ascontiguousarray(rows, dtype=np.int16).view(np.uint8).reshape(-1, 8)
+        [buffer] = trimkit.exchange.meshopt_encode([packed], modes(MODE.ATTRIBUTES))
+        layout = layouts([len(rows), 8, MODE.ATTRIBUTES, FILTER.QUATERNION])
+        [view] = trimkit.exchange.meshopt_decode([buffer], layout)
+        return view.view(np.int16)
+
+    assert decoded([row]).tolist() == [[-644, -32757, -215, 429]]
+    assert np.array_equal(decoded([row] * 16), np.tile(decoded([row]), (16, 1)))
+
+
+@meshopt_skip
 @pytest.mark.parametrize(
     "row, message",
     [

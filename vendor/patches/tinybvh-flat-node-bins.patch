@@ -18,14 +18,13 @@ Covered by: tests/test_bvh.py::test_flat_mesh_with_spatial_splits, which
 
 --- a/tiny_bvh_base.h
 +++ b/tiny_bvh_base.h
-@@ -3212,7 +3212,15 @@
+@@ -3212,7 +3212,14 @@
  				// find optimal object split
  				BinBox binBox[3][MAXHQBINS];
  				Index count[3][MAXHQBINS];
 -				const Vec3 rpd3 = Vec3( Vec3( (Float)binCount ) / (node.aabbMax - node.aabbMin) ), nmin3 = node.aabbMin;
 +				//// TRIMKIT PATCH: fix.flat-node-bins
-+				// trimkit (vendor/patches/tinybvh-flat-node-bins.patch): no bins on an axis the node
-+				// is flat on, as the plain builder does; otherwise 0 * inf = NaN is cast to int
++				// no bins on an axis the node is flat on, as the plain builder does (0 * inf = NaN cast to int)
 +				const Vec3 extent3 = node.aabbMax - node.aabbMin;
 +				const Vec3 rpd3 = Vec3(
 +					extent3.x > minDim.x ? ((Float)binCount / extent3.x) : 0,

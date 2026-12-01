@@ -210,11 +210,11 @@ How it does, on 8 cores, against a plain loop and the best of three pools writte
 | uneven: 10,000 items of 1 µs, the first eighth 20 times slower | 33,484 | 4,287 | 4,272 |
 | random: 10,000 items of 1 µs, each 2 to 128 times that at random | 17,829 | 2,315 | 2,537 |
 
-A tiny call wakes no helper thread, which is why it costs about what the plain loop costs. The bench runs 144 cells like these, with one caller and with four, alone and beside a busy neighbour. It fails a cell where the pool takes 10% longer than the best hand-written pool (plus 20 µs and one costliest item), or 25% more CPU (plus 50 µs), in each of three tries.
+A tiny call wakes no helper thread, which is why it costs about what the plain loop costs. The bench runs 144 cells like these, with one caller and with one caller per core, alone and beside a busy neighbour. Each cell is measured once, over seven rounds. A cell fails if the pool takes 10% longer than the best hand-written pool (plus 24 µs and one costliest item), or uses 25% more CPU (plus 50 µs). It also fails if any caller's call loses to that caller's own plain loop. Each round runs the plain loop just before and just after the pool, and each caller times its own call. A call may trail the slower of its two plain loops by that same small allowance, plus the gap between a caller's two plain loops. Beside the busy neighbour only the CPU rule gates: there a thread runs when the system next gives it a turn, a millisecond or more away, so times repeat too poorly to hold to a bound, and they are printed instead.
 
 The pool is used by big batches in `RayScene`, `Boxes` and `CollisionScene` queries, by the heavy inner steps of `decompose` and `parametrize`, and by the lists of buffers the glTF compression calls take. Everything else runs on the calling thread, and no vendored library starts threads of its own.
 
-The pool only uses cores the process is allowed to use, and it respects a Linux container's CPU limit. Helper threads exit after 10 seconds with no work. If you fork within those 10 seconds, CPython prints its warning about forking a process that has threads.
+The pool only uses cores the process is allowed to use, and it respects a Linux container's CPU limit. Helper threads are for a call that is alone. When several threads call at once, each runs its own loop and no helpers get in the way, and the next call after them runs alone too. The cost is that two threads calling at once on a 32-core machine use one core each. Helper threads exit after 10 seconds with no work. If you fork within those 10 seconds, CPython prints its warning about forking a process that has threads.
 
 ### Compressed glTF
 

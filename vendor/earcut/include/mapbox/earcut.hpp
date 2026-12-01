@@ -119,8 +119,8 @@ private:
     void buildBlockIndex(std::size_t maxNodes, std::size_t numHoles);
     void indexSegment(Node* head, Node* stop);
     void growBlock(Node* head, Node* tail);
-    //// TRIMKIT PATCH: perf.hole-bridge-blocks
-    //// TRIMKIT END PATCH
+    Node* liveBlockHead(std::size_t b);
+    Node* liveBlockStop(std::size_t b);
     bool sectorContainsSector(const Node* m, const Node* p);
     void indexCurve(Node* start);
     Node* sortLinked(Node* list);
@@ -237,10 +237,11 @@ private:
     // chosen bridge can differ from the un-indexed code — a different but equally valid result.
     static constexpr int32_t K = 16; // edges per block
     std::vector<double> blockBBox;   // [minX,minY,maxX,maxY] per block
+    std::vector<Node*> blockHead;    // first node of each block's segment
+    std::vector<Node*> blockStop;    // node just past each block's segment (exclusive walk bound)
     //// TRIMKIT PATCH: perf.hole-bridge-blocks
-    // trimkit (vendor/patches/earcut-hole-bridge-blocks.patch): each block's own nodes, so its
-    // walk never runs on through holes spliced in later (quadratic in the number of holes)
-    std::vector<Node*> blockNodes;   // the K nodes whose edges each block owns, null-padded
+    // each block's own K nodes, null-padded: walking its run would also walk every hole spliced in later
+    std::vector<Node*> blockNodes;
     //// TRIMKIT END PATCH
     std::size_t numBlocks = 0;
     // true only while eliminateHoles merges holes, so removeNode keeps the block index live (growBlock)
@@ -387,9 +388,7 @@ void Earcut<N>::earcutLinked(Node* ear) {
     Node* next;
     bool cured = false;
     //// TRIMKIT PATCH: perf.convex-ring
-    // trimkit (vendor/patches/earcut-convex-ring.patch, a port of earcut.js PR #212):
-    // a strictly convex ring has no vertex that could block an ear, so skip the point checks until a candidate fails;
-    // without this, a big convex ring is cut as one fan of long triangles and each hashed check scans O(n) points
+    // earcut.js PR #212: a strictly convex ring has no vertex that could block an ear, so skip the point checks
     bool convex = hashing ? isConvex(ear) : false;
     //// TRIMKIT END PATCH
 
@@ -659,12 +658,7 @@ typename Earcut<N>::Node* Earcut<N>::findHoleBridge(Node* hole, Node* outerNode)
         if (hy < blockBBox[g + 1] || hy > blockBBox[g + 3] || blockBBox[g] > hx || blockBBox[g + 2] <= qx) continue;
 
         //// TRIMKIT PATCH: perf.hole-bridge-blocks
-        // trimkit (vendor/patches/earcut-hole-bridge-blocks.patch):
-        // only the block's own K nodes: holes spliced into its run later are
-        // indexed as blocks of their own, so walking on into them is wasted
-        for (int32_t k = 0; k < K; k++) {
-            p = blockNodes[b * K + k];
-            if (!p) break;
+        for (int32_t k = 0; k < K && (p = blockNodes[b * K + k]); k++) {
         //// TRIMKIT END PATCH
             if (p->prev->next == p) { // skip nodes removed by filterPoints (stale in the index)
                 if (equals(hole, p->next))
@@ -701,9 +695,7 @@ typename Earcut<N>::Node* Earcut<N>::findHoleBridge(Node* hole, Node* outerNode)
             continue;
 
         //// TRIMKIT PATCH: perf.hole-bridge-blocks
-        for (int32_t k = 0; k < K; k++) {
-            p = blockNodes[b * K + k];
-            if (!p) break;
+        for (int32_t k = 0; k < K && (p = blockNodes[b * K + k]); k++) {
         //// TRIMKIT END PATCH
             if (p->prev->next == p && hx >= p->x && p->x >= mx && hx != p->x && // skip dead nodes
                 pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p->x, p->y)) {
@@ -733,6 +725,10 @@ void Earcut<N>::buildBlockIndex(std::size_t maxNodes, std::size_t numHoles) {
     // trailing block per appended segment (outer ring + one per hole)
     const std::size_t maxBlocks = (maxNodes + 2 * numHoles + K - 1) / K + numHoles + 2;
     if (blockBBox.size() < maxBlocks * 4) blockBBox.resize(maxBlocks * 4);
+    if (blockHead.size() < maxBlocks) {
+        blockHead.resize(maxBlocks);
+        blockStop.resize(maxBlocks);
+    }
     //// TRIMKIT PATCH: perf.hole-bridge-blocks
     if (blockNodes.size() < maxBlocks * K) blockNodes.resize(maxBlocks * K);
     //// TRIMKIT END PATCH
@@ -746,12 +742,13 @@ void Earcut<N>::indexSegment(Node* head, Node* stop) {
     Node* p = head;
     do {
         const std::size_t b = numBlocks++;
-        //// TRIMKIT PATCH: perf.hole-bridge-blocks
+        blockHead[b] = p;
         double bMinX = p->x, bMinY = p->y, bMaxX = p->x, bMaxY = p->y;
         int32_t k = 0;
         do {
-            blockNodes[b * K + k] = p;      // the node owning edge p->c
-        //// TRIMKIT END PATCH
+            //// TRIMKIT PATCH: perf.hole-bridge-blocks
+            blockNodes[b * K + k] = p;
+            //// TRIMKIT END PATCH
             Node* c = p->next;              // edge p->c; bbox must bound both endpoints
             p->z = static_cast<int32_t>(b); // reuse z as the owning block during eliminateHoles (see growBlock)
             if (c->x < bMinX) bMinX = c->x;
@@ -760,6 +757,7 @@ void Earcut<N>::indexSegment(Node* head, Node* stop) {
             if (c->y > bMaxY) bMaxY = c->y;
             p = c;
         } while (++k < K && p != stop);
+        blockStop[b] = p;
         //// TRIMKIT PATCH: perf.hole-bridge-blocks
         for (int32_t rest = k; rest < K; rest++) blockNodes[b * K + rest] = nullptr;
         //// TRIMKIT END PATCH
@@ -783,8 +781,26 @@ void Earcut<N>::growBlock(Node* head, Node* tail) {
     if (tail->y > blockBBox[g + 3]) blockBBox[g + 3] = tail->y;
 }
 
-//// TRIMKIT PATCH: perf.hole-bridge-blocks
-//// TRIMKIT END PATCH
+// the block's head node can be removed by filterPoints during merges; advance it to the next live
+// node so the walk doesn't start on (and immediately terminate at) a dead node. For the single
+// full-ring seed block (head == stop) the same forward advance keeps them equal, so the do-while
+// still laps the whole ring instead of collapsing to an empty walk.
+template <typename N>
+typename Earcut<N>::Node* Earcut<N>::liveBlockHead(std::size_t b) {
+    Node* head = blockHead[b];
+    while (head->prev->next != head) head = head->next;
+    blockHead[b] = head;
+    return head;
+}
+
+template <typename N>
+typename Earcut<N>::Node* Earcut<N>::liveBlockStop(std::size_t b) {
+    Node* stop = blockStop[b];
+    while (stop->prev->next != stop) stop = stop->next;
+    blockStop[b] = stop;
+    return stop;
+}
+
 // whether sector in vertex m contains sector in vertex p in the same coordinates
 template <typename N>
 bool Earcut<N>::sectorContainsSector(const Node* m, const Node* p) {

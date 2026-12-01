@@ -7,8 +7,10 @@ blocks each walked their run of the ring from `blockHead` to `blockStop` along
 `next`. Every hole spliced into a run lands inside an earlier block's walk, so
 the walks lengthen with every hole merged: quadratic in the number of holes
 (10,000 random holes walked 2e8 nodes). Each block now records its own K nodes
-and walks only those. A merged hole's edges are indexed as blocks of their own,
-so every edge is still visited: once, instead of again for every later hole.
+(`blockNodes`) and walks only those. A merged hole's edges are indexed as
+blocks of their own, so every edge is still visited: once, instead of again
+for every later hole. `blockHead`, `blockStop` and their live-node helpers are
+left as they are, written and no longer read.
 
 Measured 2026-11-01 in the trimkit-dev image (g++ 14.2 -O3, i7-12700K, one
 pinned core), best of 7, earcut-convex-ring.patch alone vs with this:
@@ -20,37 +22,23 @@ Correctness: identical triangles to pristine over 1,425,929 differential fuzz
 runs (601 s) and 716 hard inputs, clean under ASan and UBSan. A smaller fix
 (splitting a block's run at each splice) is as fast but resolves equal-x ties
 differently, so it belongs upstream rather than here.
-Covered by: tests/test_earcut.py::test_many_holes_are_not_quadratic (10,000
-holes under a time bound), fuzz/earcut.cpp (up to 144 holes).
+Covered by: tests/test_triangulate.py::test_many_holes_are_not_quadratic (10,000
+holes under a time bound), fuzz/triangulate.cpp (up to 144 holes).
 
 --- a/include/mapbox/earcut.hpp
 +++ b/include/mapbox/earcut.hpp
-@@ -119,8 +119,8 @@
-     void buildBlockIndex(std::size_t maxNodes, std::size_t numHoles);
-     void indexSegment(Node* head, Node* stop);
-     void growBlock(Node* head, Node* tail);
--    Node* liveBlockHead(std::size_t b);
--    Node* liveBlockStop(std::size_t b);
-+    //// TRIMKIT PATCH: perf.hole-bridge-blocks
-+    //// TRIMKIT END PATCH
-     bool sectorContainsSector(const Node* m, const Node* p);
-     void indexCurve(Node* start);
-     Node* sortLinked(Node* list);
-@@ -237,8 +237,11 @@
-     // chosen bridge can differ from the un-indexed code — a different but equally valid result.
-     static constexpr int32_t K = 16; // edges per block
+@@ -239,6 +239,10 @@
      std::vector<double> blockBBox;   // [minX,minY,maxX,maxY] per block
--    std::vector<Node*> blockHead;    // first node of each block's segment
--    std::vector<Node*> blockStop;    // node just past each block's segment (exclusive walk bound)
+     std::vector<Node*> blockHead;    // first node of each block's segment
+     std::vector<Node*> blockStop;    // node just past each block's segment (exclusive walk bound)
 +    //// TRIMKIT PATCH: perf.hole-bridge-blocks
-+    // trimkit (vendor/patches/earcut-hole-bridge-blocks.patch): each block's own nodes, so its
-+    // walk never runs on through holes spliced in later (quadratic in the number of holes)
-+    std::vector<Node*> blockNodes;   // the K nodes whose edges each block owns, null-padded
++    // each block's own K nodes, null-padded: walking its run would also walk every hole spliced in later
++    std::vector<Node*> blockNodes;
 +    //// TRIMKIT END PATCH
      std::size_t numBlocks = 0;
      // true only while eliminateHoles merges holes, so removeNode keeps the block index live (growBlock)
      bool indexActive = false;
-@@ -655,10 +658,14 @@
+@@ -653,10 +657,9 @@
      for (std::size_t b = 0, g = 0; b < numBlocks; b++, g += 4) {
          if (hy < blockBBox[g + 1] || hy > blockBBox[g + 3] || blockBBox[g] > hx || blockBBox[g + 2] <= qx) continue;
  
@@ -59,17 +47,12 @@ holes under a time bound), fuzz/earcut.cpp (up to 144 holes).
 -        p = liveBlockHead(b);
 -        do {
 +        //// TRIMKIT PATCH: perf.hole-bridge-blocks
-+        // trimkit (vendor/patches/earcut-hole-bridge-blocks.patch):
-+        // only the block's own K nodes: holes spliced into its run later are
-+        // indexed as blocks of their own, so walking on into them is wasted
-+        for (int32_t k = 0; k < K; k++) {
-+            p = blockNodes[b * K + k];
-+            if (!p) break;
++        for (int32_t k = 0; k < K && (p = blockNodes[b * K + k]); k++) {
 +        //// TRIMKIT END PATCH
              if (p->prev->next == p) { // skip nodes removed by filterPoints (stale in the index)
                  if (equals(hole, p->next))
                      return p->next;
-@@ -671,8 +678,9 @@
+@@ -669,8 +672,9 @@
                      }
                  }
              }
@@ -81,7 +64,7 @@ holes under a time bound), fuzz/earcut.cpp (up to 144 holes).
      }
  
      if (!m) return 0;
-@@ -692,9 +700,11 @@
+@@ -690,9 +694,9 @@
          if (blockBBox[g + 2] < mx || blockBBox[g] > hx || blockBBox[g + 3] < tminY || blockBBox[g + 1] > tmaxY)
              continue;
  
@@ -89,14 +72,12 @@ holes under a time bound), fuzz/earcut.cpp (up to 144 holes).
 -        p = liveBlockHead(b);
 -        do {
 +        //// TRIMKIT PATCH: perf.hole-bridge-blocks
-+        for (int32_t k = 0; k < K; k++) {
-+            p = blockNodes[b * K + k];
-+            if (!p) break;
++        for (int32_t k = 0; k < K && (p = blockNodes[b * K + k]); k++) {
 +        //// TRIMKIT END PATCH
              if (p->prev->next == p && hx >= p->x && p->x >= mx && hx != p->x && // skip dead nodes
                  pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p->x, p->y)) {
                  const double tanCur = std::abs(hy - p->y) / (hx - p->x); // tangential
-@@ -708,8 +718,9 @@
+@@ -706,8 +710,9 @@
                      tanMin = tanCur;
                  }
              }
@@ -108,74 +89,33 @@ holes under a time bound), fuzz/earcut.cpp (up to 144 holes).
      }
  
      return m;
-@@ -722,10 +733,9 @@
-     // trailing block per appended segment (outer ring + one per hole)
-     const std::size_t maxBlocks = (maxNodes + 2 * numHoles + K - 1) / K + numHoles + 2;
-     if (blockBBox.size() < maxBlocks * 4) blockBBox.resize(maxBlocks * 4);
--    if (blockHead.size() < maxBlocks) {
--        blockHead.resize(maxBlocks);
--        blockStop.resize(maxBlocks);
--    }
+@@ -724,6 +729,9 @@
+         blockHead.resize(maxBlocks);
+         blockStop.resize(maxBlocks);
+     }
 +    //// TRIMKIT PATCH: perf.hole-bridge-blocks
 +    if (blockNodes.size() < maxBlocks * K) blockNodes.resize(maxBlocks * K);
 +    //// TRIMKIT END PATCH
      numBlocks = 0;
  }
  
-@@ -736,10 +746,12 @@
-     Node* p = head;
-     do {
-         const std::size_t b = numBlocks++;
--        blockHead[b] = p;
--        double bMinX = p->x, bMinY = p->y, bMaxX = p->x, bMaxY = p->y;
--        int32_t k = 0;
--        do {
-+        //// TRIMKIT PATCH: perf.hole-bridge-blocks
-+        double bMinX = p->x, bMinY = p->y, bMaxX = p->x, bMaxY = p->y;
-+        int32_t k = 0;
-+        do {
-+            blockNodes[b * K + k] = p;      // the node owning edge p->c
-+        //// TRIMKIT END PATCH
+@@ -738,6 +746,9 @@
+         double bMinX = p->x, bMinY = p->y, bMaxX = p->x, bMaxY = p->y;
+         int32_t k = 0;
+         do {
++            //// TRIMKIT PATCH: perf.hole-bridge-blocks
++            blockNodes[b * K + k] = p;
++            //// TRIMKIT END PATCH
              Node* c = p->next;              // edge p->c; bbox must bound both endpoints
              p->z = static_cast<int32_t>(b); // reuse z as the owning block during eliminateHoles (see growBlock)
              if (c->x < bMinX) bMinX = c->x;
-@@ -748,7 +760,9 @@
-             if (c->y > bMaxY) bMaxY = c->y;
+@@ -747,6 +758,9 @@
              p = c;
          } while (++k < K && p != stop);
--        blockStop[b] = p;
+         blockStop[b] = p;
 +        //// TRIMKIT PATCH: perf.hole-bridge-blocks
 +        for (int32_t rest = k; rest < K; rest++) blockNodes[b * K + rest] = nullptr;
 +        //// TRIMKIT END PATCH
          const std::size_t g = b * 4;
          blockBBox[g] = bMinX;
          blockBBox[g + 1] = bMinY;
-@@ -769,26 +783,8 @@
-     if (tail->y > blockBBox[g + 3]) blockBBox[g + 3] = tail->y;
- }
- 
--// the block's head node can be removed by filterPoints during merges; advance it to the next live
--// node so the walk doesn't start on (and immediately terminate at) a dead node. For the single
--// full-ring seed block (head == stop) the same forward advance keeps them equal, so the do-while
--// still laps the whole ring instead of collapsing to an empty walk.
--template <typename N>
--typename Earcut<N>::Node* Earcut<N>::liveBlockHead(std::size_t b) {
--    Node* head = blockHead[b];
--    while (head->prev->next != head) head = head->next;
--    blockHead[b] = head;
--    return head;
--}
--
--template <typename N>
--typename Earcut<N>::Node* Earcut<N>::liveBlockStop(std::size_t b) {
--    Node* stop = blockStop[b];
--    while (stop->prev->next != stop) stop = stop->next;
--    blockStop[b] = stop;
--    return stop;
--}
--
-+//// TRIMKIT PATCH: perf.hole-bridge-blocks
-+//// TRIMKIT END PATCH
- // whether sector in vertex m contains sector in vertex p in the same coordinates
- template <typename N>
- bool Earcut<N>::sectorContainsSector(const Node* m, const Node* p) {

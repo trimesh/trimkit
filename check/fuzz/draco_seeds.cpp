@@ -1,8 +1,8 @@
 // Write a cube as draco buffers in both encodings, with and without extra
 // attributes, as seeds for check/fuzz/draco.cpp: our binding only writes sequential
 // buffers, while glTF files from Blender and most exporters are edgebreaker.
-// Each encoder is made here, as ExpertEncoder no longer picks edgebreaker
-// (vendor/patches/draco-no-edgebreaker-encoder.patch), though it is still built.
+// The edgebreaker encoder is vendored but linked only here: the guest makes
+// the sequential one itself (src/sandbox/draco.cpp).
 #include <draco/compression/config/encoder_options.h>
 #include <draco/compression/mesh/mesh_edgebreaker_encoder.h>
 #include <draco/compression/mesh/mesh_sequential_encoder.h>

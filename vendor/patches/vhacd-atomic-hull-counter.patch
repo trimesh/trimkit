@@ -20,21 +20,17 @@ Covered by: tests/test_threads.py (vhacd.decompose on 8 threads), which
      std::vector<VHACD::Vertex>                  m_vertices;
      std::vector<VHACD::Triangle>                m_indices;
 -    static uint32_t                             m_voxelHullCount;
--    IVHACD::Parameters                          m_params;
--    VHACDCallbacks*                             m_callbacks{ nullptr };
--};
--
--uint32_t VoxelHull::m_voxelHullCount = 0;
 +    //// TRIMKIT PATCH: fix.atomic-hull-counter
-+    // trimkit (vendor/patches/vhacd-atomic-hull-counter.patch): atomic, as concurrent
-+    // decompositions all increment it (a data race under TSan); its value is never read
-+    static std::atomic<uint32_t>                m_voxelHullCount;
-+    IVHACD::Parameters                          m_params;
-+    VHACDCallbacks*                             m_callbacks{ nullptr };
-+};
-+
-+std::atomic<uint32_t> VoxelHull::m_voxelHullCount{0};
++    static std::atomic<uint32_t>                m_voxelHullCount; // every decomposition increments it
 +    //// TRIMKIT END PATCH
+     IVHACD::Parameters                          m_params;
+     VHACDCallbacks*                             m_callbacks{ nullptr };
+ };
+ 
+-uint32_t VoxelHull::m_voxelHullCount = 0;
++//// TRIMKIT PATCH: fix.atomic-hull-counter
++std::atomic<uint32_t> VoxelHull::m_voxelHullCount{0};
++//// TRIMKIT END PATCH
  
  VoxelHull::VoxelHull(const VoxelHull& parent,
                       SplitAxis axis,

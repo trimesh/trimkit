@@ -96,10 +96,10 @@ void w2c_trimkit_out_of_memory(w2c_trimkit* /*unused*/) {
 // Grown and freed through the allocation door (allocator.cpp), and made here:
 // an instance's memory and tables are made inside the call (run_in_guest),
 // so one the door refuses traps, rather than leave wasm2c a null
-void* trimkit_guest_resize(void* block, std::size_t bytes) noexcept;
+void* trimkit_door_resize(void* block, std::size_t bytes) noexcept;
 void* trimkit_guest_calloc(std::size_t count, std::size_t size);
 void* trimkit_guest_calloc(std::size_t count, std::size_t size) {
-    void* data = size != 0 && count > SIZE_MAX / size ? nullptr : trimkit_guest_resize(nullptr, count * size);
+    void* data = size != 0 && count > SIZE_MAX / size ? nullptr : trimkit_door_resize(nullptr, count * size);
     if (data == nullptr) {
         ran_out_of_memory = true;
         wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);

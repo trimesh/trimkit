@@ -1,14 +1,15 @@
 """
 Fuzz the Python boundary of every function: random dtypes, shapes, strides,
 read-only flags and values go in, and each call must either raise
-ValueError or TypeError, or return fresh arrays with indices in range.
+ValueError or TypeError, or return fresh arrays with indices in range: the
+same, to the bit, made as a serial loop and on a schedule drawn from the input.
 Run by `uv run scripts fuzz`, after the native harnesses, against an ASan build.
 """
 
-import contextlib
 import pathlib
 import sys
 import warnings
+import zlib
 
 import atheris
 
@@ -383,16 +384,39 @@ if sorted(helpers.CASES) != NAMES:
     sys.exit(f"check/fuzz/atheris_bindings.py must fuzz exactly {sorted(helpers.CASES)}, not {NAMES}")
 
 
-def one(data: atheris.FuzzedDataProvider) -> None:
-    check(FUZZED[NAMES[data.ConsumeIntInRange(0, len(NAMES) - 1)]](data))
+def one(data: atheris.FuzzedDataProvider):
+    result = FUZZED[NAMES[data.ConsumeIntInRange(0, len(NAMES) - 1)]](data)
+    check(result)
+    return result
+
+
+def answer(raw: bytes, schedule: int):
+    """
+    The input's call made on `schedule` (trimkit._schedule): what it gave, or
+    the refusal it raised. Refusing bad input with ValueError or TypeError is
+    a correct outcome; RuntimeError is not (a trap in the sandbox's guest is
+    a draco bug to patch), and is raised
+    """
+    trimkit._schedule(schedule)
+    try:
+        return one(atheris.FuzzedDataProvider(raw)), None
+    except (ValueError, TypeError, MemoryError) as refused:
+        return None, type(refused)
+    finally:
+        trimkit._schedule(0)
 
 
 def test_one_input(raw: bytes) -> None:
-    data = atheris.FuzzedDataProvider(raw)
-    # refusing bad input with an exception is the correct outcome. RuntimeError
-    # is not: a trap in the sandbox's guest is a draco bug to patch
-    with contextlib.suppress(ValueError, TypeError, MemoryError):
-        one(data)
+    # the answer a serial loop gives, to the bit, on a schedule drawn from the
+    # input (check/tests/test_threads.py, test_answers_are_the_maps): or the
+    # same refusal. Not memory, which more threads may use more of
+    serial, serial_refused = answer(raw, -1)
+    drawn, drawn_refused = answer(raw, 1 + zlib.crc32(raw) % 65536)
+    if MemoryError in (serial_refused, drawn_refused):
+        return
+    assert drawn_refused == serial_refused, f"{drawn_refused} on a drawn schedule, {serial_refused} serially"
+    if serial_refused is None:
+        assert helpers.same_answers(drawn, serial), "a drawn schedule answered otherwise"
 
 
 atheris.Setup(sys.argv, test_one_input)

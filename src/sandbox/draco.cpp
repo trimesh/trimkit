@@ -18,9 +18,11 @@
 #include "draco.hpp"
 
 #include <draco/compression/decode.h>
-#include <draco/compression/expert_encode.h>
+#include <draco/compression/config/encoder_options.h>
+#include <draco/compression/mesh/mesh_sequential_encoder.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -78,6 +80,26 @@ bool range_fits(const void* data, std::size_t size) {
     return std::int64_t{*highest} - std::int64_t{*lowest} <= MOST_INTEGER_RANGE;
 }
 
+// Whether draco can quantize these float32 values to `bits`: it divides
+// 2**bits - 1 by their widest range, in float, and a range too narrow to
+// divide by (a few denormals wide) makes that infinite, every value then a
+// quantized int32 out of range that its own decoder refuses. Such an
+// attribute is stored losslessly, which keeps every promise quantizing does
+bool quantizable(const void* data, std::size_t count, std::size_t components, int bits) {
+    const auto* values = static_cast<const float*>(data);
+    float range = 0.f;
+    for (std::size_t c = 0; c < components && count > 0; c++) {
+        float lowest = values[c];
+        float highest = values[c];
+        for (std::size_t i = 1; i < count; i++) {
+            lowest = std::min(lowest, values[(i * components) + c]);
+            highest = std::max(highest, values[(i * components) + c]);
+        }
+        range = std::max(range, highest - lowest);
+    }
+    return range == 0.f || std::isfinite(static_cast<float>((1 << bits) - 1) / range);
+}
+
 }  // namespace
 
 std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size_t index_count, std::size_t count,
@@ -94,7 +116,7 @@ std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size
         mesh.SetFace(draco::FaceIndex(static_cast<std::uint32_t>(i)), face);
     }
     // one value per point in point order, so draco keeps our vertex order
-    draco::ExpertEncoder encoder(mesh);
+    draco::EncoderOptions options = draco::EncoderOptions::CreateDefaultOptions();
     for (std::size_t i = 0; i < attributes.size(); i++) {
         const DracoAttributeInput& a = attributes[i];
         const draco::DataType type = DATA_TYPES[static_cast<std::size_t>(a.component)];
@@ -117,14 +139,17 @@ std::string trimkit::draco_encode_mesh(const std::uint32_t* triangles, std::size
         }
         mesh.attribute(id)->buffer()->Update(a.data, stride * static_cast<std::int64_t>(count));
         const int quantized = bits >= 0 ? static_cast<int>(bits) : quantization_bits(kind);
-        if (type == draco::DT_FLOAT32 && quantized > 0) {
-            encoder.SetAttributeQuantization(id, quantized);
+        if (type == draco::DT_FLOAT32 && quantized > 0 && quantizable(a.data, count, a.components, quantized)) {
+            options.SetAttributeInt(id, "quantization_bits", quantized);
         }
     }
-    encoder.SetSpeedOptions(10 - COMPRESSION_LEVEL, 10 - COMPRESSION_LEVEL);
-    encoder.SetEncodingMethod(draco::MESH_SEQUENTIAL_ENCODING);
+    options.SetSpeed(10 - COMPRESSION_LEVEL, 10 - COMPRESSION_LEVEL);
+    // sequential, which keeps vertex order (edgebreaker reorders them), and
+    // the one mesh encoder linked: its edgebreaker decoder stays
+    draco::MeshSequentialEncoder encoder;
+    encoder.SetMesh(mesh);
     draco::EncoderBuffer buffer;
-    const draco::Status status = encoder.EncodeToBuffer(&buffer);
+    const draco::Status status = encoder.Encode(options, &buffer);
     if (!status.ok()) {
         return "draco failed to encode: " + status.error_msg_string();
     }

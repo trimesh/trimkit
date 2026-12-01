@@ -1083,7 +1083,10 @@ struct ArrayBase
 
 	void resize(uint32_t newSize, bool exact)
 	{
-		size = newSize;
+		//// TRIMKIT PATCH: fix.grow-then-size
+		// a local until the buffer has grown: an allocation that throws leaves the array whole
+		const uint32_t size = newSize;
+		//// TRIMKIT END PATCH
 		if (size > capacity) {
 			// First allocation is always exact. Otherwise, following allocations grow array to 150% of desired size.
 			uint32_t newBufferSize;
@@ -1093,6 +1096,10 @@ struct ArrayBase
 				newBufferSize = size + (size >> 2);
 			setArrayCapacity(newBufferSize);
 		}
+		//// TRIMKIT PATCH: fix.grow-then-size
+		// the array's own, now that nothing can throw
+		this->size = newSize;
+		//// TRIMKIT END PATCH
 	}
 
 	void setArrayCapacity(uint32_t newCapacity)

@@ -91,6 +91,23 @@ std::unique_ptr<MeshBvh> built_bvh(const Build& build) {
     build(*bvh);
     bvh->context.free(bvh->fragment, bvh->context.userdata);
     bvh->fragment = nullptr;
+    // tinybvh's traversals push onto a stack of TINYBVH_STACK_SIZE nodes that
+    // nothing checks, so a vendored patch has its builders make a leaf there
+    // (vendor/patches/tinybvh-leaf-at-stack-depth.patch). Checked builds walk
+    // every node, each with how many nodes its path from the root holds
+    std::vector<std::pair<std::uint64_t, std::size_t>> unvisited;
+    if (trimkit::CHECKED) {
+        unvisited.emplace_back(0, 1);
+    }
+    while (!unvisited.empty()) {
+        const auto [index, depth] = unvisited.back();
+        unvisited.pop_back();
+        trimkit::checked(depth <= TINYBVH_STACK_SIZE, "no BVH is deeper than tinybvh's traversal stack");
+        if (!bvh->bvhNode[index].isLeaf()) {
+            unvisited.emplace_back(bvh->bvhNode[index].leftFirst, depth + 1);
+            unvisited.emplace_back(bvh->bvhNode[index].leftFirst + 1, depth + 1);
+        }
+    }
     return bvh;
 }
 
@@ -248,13 +265,14 @@ struct Hit {
 class RayMesh {
 public:
     explicit RayMesh(trimkit::RayMeshInput& mesh) : faces_(std::move(mesh.faces)) {
-        const double* v = mesh.vertices;
+        std::vector<double> v;
+        trimkit::append_checked(mesh.vertices, 3 * mesh.vertex_count, &v);
         vertices_.resize(mesh.vertex_count);
         for (std::size_t i = 0; i < mesh.vertex_count; i++) {
             vertices_[i] = Vec(v[3 * i], v[(3 * i) + 1], v[(3 * i) + 2]);
         }
         // the largest coordinate's magnitude
-        const trimkit::PointBounds bounds = trimkit::bounds_of(v, mesh.vertex_count);
+        const trimkit::PointBounds bounds = trimkit::bounds_of(v.data(), mesh.vertex_count);
         double extent = 0.0;
         for (std::size_t axis = 0; axis < 3 && !vertices_.empty(); axis++) {
             extent = std::max({extent, std::abs(bounds.lowest[axis]), std::abs(bounds.highest[axis])});

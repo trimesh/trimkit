@@ -1,0 +1,58 @@
+kind: fix
+upstream: not for xatlas (whose last code change was in 2022): nothing throws
+through it there, as its allocator is libc's realloc, which it never checks.
+
+`ArrayBase::resize`, which every `Array` grows through (push_back, insertAt,
+copyFrom, copyTo), set the array's size first and grew its buffer after.
+src/xatlas.cpp hands xatlas the allocation door as its allocator
+(`xatlas::SetAlloc`), which refuses what memory can't hold by throwing
+std::bad_alloc, as xatlas would write through a nullptr. A refusal in
+`resize` left an array whose size was past its buffer, and the destructors
+the exception unwinds through walked it: `segment::Atlas` (computeCharts'
+scratch for each thread) and `pack::Atlas` (PackCharts' local), each calling
+the destructor of every pointer in such an array. The size is now a local
+until the buffer has grown, and the array's own after.
+
+That is all of xatlas this makes exception safe: what unwinding runs. The
+rest isn't and stays unpatched, as it would be a hunk for every structure
+xatlas builds: at 94 in 100 allocations a refusal leaves blocks nothing of
+xatlas's still points at, and `xatlas::Destroy` on an atlas cut short reads
+pointers never set. So src/xatlas.cpp never calls it, and frees every block
+a call holds itself.
+
+Found 2026-11-30 by refusing each allocation in turn of seven meshes (1 to
+1,440 faces, 9,481 allocations between them), under AddressSanitizer and
+UBSan, on one thread and on eight:
+  unpatched: of each mesh that reaches charting, 3 allocations end in a
+             reference through nullptr in those destructors, and of the three
+             spheres 4 more in `~ClusteredCharts` reading past its array
+  patched:   every one is std::bad_alloc, with every block freed
+Covered by: fuzz/xatlas.cpp, which runs each mesh again with one of its
+requests of the door refused, and tests/memory_limit.py (a mesh xatlas can't
+hold within the container's limit, which killed the process).
+
+--- a/source/xatlas/xatlas.cpp
++++ b/source/xatlas/xatlas.cpp
+@@ -1083,7 +1083,10 @@
+ 
+ 	void resize(uint32_t newSize, bool exact)
+ 	{
+-		size = newSize;
++		//// TRIMKIT PATCH: fix.grow-then-size
++		// a local until the buffer has grown: an allocation that throws leaves the array whole
++		const uint32_t size = newSize;
++		//// TRIMKIT END PATCH
+ 		if (size > capacity) {
+ 			// First allocation is always exact. Otherwise, following allocations grow array to 150% of desired size.
+ 			uint32_t newBufferSize;
+@@ -1093,6 +1096,10 @@
+ 				newBufferSize = size + (size >> 2);
+ 			setArrayCapacity(newBufferSize);
+ 		}
++		//// TRIMKIT PATCH: fix.grow-then-size
++		// the array's own, now that nothing can throw
++		this->size = newSize;
++		//// TRIMKIT END PATCH
+ 	}
+ 
+ 	void setArrayCapacity(uint32_t newCapacity)
