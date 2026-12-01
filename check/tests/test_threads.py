@@ -564,3 +564,22 @@ def test_workers_follow_affinity_as_it_widens():
     assert done.returncode == 0, done.stderr[-2000:]
     alone, widened = map(int, done.stdout.split())
     assert widened > alone, f"{widened} threads after widening, {alone} on one CPU"
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="reads /proc")
+def test_a_hang_says_where_past_signals():
+    # a child and its forked grandchild asleep with SIGABRT blocked, as a
+    # thread stuck inside a sanitizer's runtime never gets it: the failure
+    # still names both processes and where each thread waits, and the
+    # grandchild holding the pipes doesn't keep the test waiting
+    hang = (
+        "import os, signal, time\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGABRT})\n"
+        "os.fork()\n"
+        "time.sleep(600)\n"
+    )
+    with pytest.raises(pytest.fail.Exception) as failed:
+        run_python("-c", hang, timeout=2)
+    report = str(failed.value)
+    assert report.count("\nprocess ") == 2, report
+    assert report.count("nanosleep") >= 2, report
