@@ -596,3 +596,33 @@ def test_a_hang_says_where_past_signals():
     report = str(failed.value)
     assert report.count("\nprocess ") == 2, report
     assert report.count("nanosleep") >= 2, report
+
+
+# the drawn schedules each call is held to the serial loop on
+SCHEDULE_SEEDS = 12
+
+
+def test_answers_are_the_maps():
+    # the hardest promise there is: every public call's answer is a plain
+    # serial loop's, to the bit, whatever the schedule and so whatever the
+    # load. Scheduler.tla holds the pool to running each item once, and to
+    # failing only for a cause its caller sees (S2, R, D); this holds every
+    # binding to an answer that depends on no range's bounds, no thread, and
+    # nothing that ran before. Each call is made as a serial loop, then on
+    # schedules drawn to break whatever depends on one: shared at once, each
+    # claim one item to all that is left, ranges ending out of order
+    import trimkit
+
+    try:
+        for name in sorted(CASES):
+            for size in ("small", "big"):
+                given = CASES[name].arguments(size)
+                for arguments in [] if given is None else [given] if isinstance(given, dict) else given:
+                    trimkit._schedule(-1)
+                    serial = call(name, arguments)
+                    for seed in range(1, SCHEDULE_SEEDS + 1):
+                        trimkit._schedule(seed)
+                        answer = call(name, arguments)
+                        assert same_answers(answer, serial), f"{name} ({size}) on schedule {seed}"
+    finally:
+        trimkit._schedule(0)

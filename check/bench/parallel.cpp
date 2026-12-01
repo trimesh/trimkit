@@ -12,22 +12,32 @@
 // clusters and of pseudo-random weight from 2 to 128 times, small ones far
 // likelier (no period or size a branch predictor, a prefetcher or a policy
 // tuned by measuring could learn); or the first eighth 20 times (a
-// front-loaded mesh). `callers` threads make the same call at once, each its
-// own job; `noise` threads of another process spin the whole time, as other
-// work on a busy machine would. The ways take turns within each of 7 rounds,
-// so a machine whose load drifts slows them alike. Each cell prints one JSON
-// line: each way's best wall time and the CPU time that run took, in
-// microseconds (this process's alone, read once its threads have settled, so
-// a pool's spinning after the work counts against it), how many threads ran
-// the pool's items and what the pool did for them (publishes, wakes, sleeps,
-// spawns, workers woken, time spent spinning and wakes lost: built with
-// TRIMKIT_PARALLEL_COUNTERS), and the costliest single item, which no dynamic
-// schedule can promise to beat at the end of a job, and C, what the pool's
-// policy takes a wake-up to cost (src/parallel.hpp, policy::WAKE_COST_NS),
-// which `bench` holds against what a wake-up cost here.
+// front-loaded mesh). `callers` threads make the same call, each its own job
+// and each as soon as its thread has started: one after another, microseconds
+// apart, as callers come. `noise` threads of another process spin the whole
+// time, as other work on a busy machine would. The ways take turns within
+// each of 7 rounds, so a machine whose load drifts slows them alike, the
+// serial loop runs just before the pool and just after it, and every core is
+// run flat out just before each turn, so each starts at the same clock speed
+// (warm_cores). Each caller times its own call. Each cell prints one JSON
+// line: each way's best turn, from its first call beginning to its last
+// returning, and the CPU time that turn took, in microseconds (this process's
+// alone, read once its threads have settled, so a pool's spinning after the
+// work counts against it); the most any caller's pool call was over the
+// slower of that caller's own two serial loops, and the furthest any caller's
+// two were apart, each in the median round (so the pool is held to the serial
+// loop call by call, by rounds that also say what a call's timing is worth
+// here); how many threads ran the pool's items and what the pool did for
+// them over every round (publishes, wakes, sleeps, spawns, workers woken,
+// time spent waking them and spinning, and wakes lost: built with
+// TRIMKIT_PARALLEL_COUNTERS); the costliest single item and one first claim,
+// the tail no dynamic schedule can promise to beat at the end of a job
+// (src/parallel.hpp, policy::MIN_CLAIM_NS); and C, what the pool's policy
+// takes a wake-up to cost (policy::WAKE_COST_NS), which `bench` reports
+// beside what waking a worker cost its caller here.
 // Every item is checked to run exactly once.
 //
-//   check/bench/parallel [threads] [callers] [noise] [most serial ns] [only: items,item_ns,skew]
+//   check/bench/parallel [threads] [callers] [noise] [most serial ns]
 //
 // Cells whose serial work would pass `most serial ns` (2 s by default) are skipped.
 //
@@ -274,22 +284,83 @@ double cpu_seconds() {
 // run took includes its spinning, and the next run starts from quiet
 void settle() { std::this_thread::sleep_for(std::chrono::microseconds(500)); }
 
-using Way = void (*)(const Work&);
-constexpr Way WAYS[] = {serial, pool, spawn, cv_static, cv_chunks};
-constexpr std::size_t WAY_COUNT = sizeof(WAYS) / sizeof(WAYS[0]);
-constexpr std::size_t POOL = 1;
+// Every core run flat out for WARM_MS, just before a turn, so each turn starts
+// with the cores as a busy machine has them: at full clock speed, and awake.
+// A core that has idled runs slow until it has been busy a while, and is slow
+// to wake a thread on. Measured on an E-core of an i9-14900K: the same loop
+// ran 2.3 times slower after 1 ms of work than after 3, and 5.5 times slower
+// when its work came 30 us at a time, a millisecond apart; a woken thread ran
+// 4 us later on a core idle for half a millisecond, and 34 us later (71 at the
+// 90th percentile) on one idle for five. So a way's time was what the turn
+// before it had left the cores at, and which cores its threads woke on
+constexpr auto WARM_MS = std::chrono::milliseconds(3);
+void warm_cores() {
+    const auto until = std::chrono::steady_clock::now() + WARM_MS;
+    const auto spin_until = [until] {
+        while (std::chrono::steady_clock::now() < until) {
+        }
+    };
+    std::vector<std::thread> others;
+    for (unsigned k = 1; k < threads; k++) {
+        others.emplace_back(spin_until);
+    }
+    spin_until();
+    for (std::thread& other : others) {
+        other.join();
+    }
+}
 
-struct Cell {
-    double wall_us[WAY_COUNT];
-    double cpu_us[WAY_COUNT];
-    int pool_threads = 0;
-    std::uint64_t publishes = 0, wakes = 0, sleeps = 0, spawns = 0, woken = 0, spin_ns = 0;
+// a round's turns: the serial loop on each side of the pool, then the ways
+// written by hand
+using Way = void (*)(const Work&);
+constexpr Way WAYS[] = {serial, pool, serial, spawn, cv_static, cv_chunks};
+constexpr std::size_t WAY_COUNT = sizeof(WAYS) / sizeof(WAYS[0]);
+constexpr std::size_t SERIAL = 0;
+constexpr std::size_t POOL = 1;
+constexpr std::size_t SERIAL_AFTER = 2;
+constexpr std::size_t ROUNDS = 7;
+
+// what the pool did, as its counters say
+struct PoolDid {
+    std::uint64_t publishes, wakes, sleeps, spawns, woken, spin_ns, wake_ns;
 };
 
-// `rounds` rounds, every way once a round, in turn, with `callers` threads
-// each running its own copy of the work at once: the best of each, every item
+PoolDid pool_did() {
+    const trimkit::parallel::PoolCounters& counters = trimkit::parallel::counters;
+    return PoolDid{counters.publishes.load(), counters.wakes.load(),   counters.sleeps.load(), counters.spawns.load(),
+                   counters.woken.load(),     counters.spin_ns.load(), counters.wake_ns.load()};
+}
+
+struct Cell {
+    double turn_us[WAY_COUNT];  // each way's best turn: from the first caller's call beginning to the last's returning
+    double cpu_us[WAY_COUNT];   // and the CPU that turn took
+    // in the median round: the most any caller's pool call took over the
+    // slower of its own serial loops before and after, and the furthest any
+    // caller's two serial loops were apart
+    double pool_over_serial_us = 0;
+    double serial_apart_us = 0;
+    int pool_threads = 0;
+    PoolDid did{};  // over every round
+};
+
+double median(double (&values)[ROUNDS]) {
+    std::sort(values, values + ROUNDS);
+    return values[ROUNDS / 2];
+}
+
+// When one caller's call began and returned, on the clock every caller reads
+struct CallSpan {
+    std::chrono::steady_clock::time_point began, returned;
+    double us() const { return std::chrono::duration<double, std::micro>(returned - began).count(); }
+};
+
+// ROUNDS rounds, every way once a round, in turn, with `callers` threads each
+// making the call on its own copy of the work, each as soon as it has
+// started: one after another, as callers come, the first under way before the
+// last begins. Each caller times its own call, so a turn is timed from the
+// first call beginning, not from its threads being asked for. Every item is
 // checked to have run exactly once
-Cell measure(const Work& shape, unsigned callers, int rounds) {
+Cell measure(const Work& shape, unsigned callers) {
     std::vector<std::vector<std::atomic<std::uint32_t>>> ran(callers);
     std::vector<Work> works(callers, shape);
     std::atomic<std::uint64_t> indexes{0};
@@ -298,14 +369,14 @@ Cell measure(const Work& shape, unsigned callers, int rounds) {
         works[c].ran = &ran[c];
     }
     Cell cell{};
-    for (double& wall : cell.wall_us) {
-        wall = 1e300;
+    for (double& turn : cell.turn_us) {
+        turn = 1e300;
     }
-    for (int round = 0; round < rounds; round++) {
+    double pool_over_serial[ROUNDS];
+    double serial_apart[ROUNDS];
+    std::vector<CallSpan> calls(WAY_COUNT * callers);  // each caller's call, by way
+    for (std::size_t round = 0; round < ROUNDS; round++) {
         for (std::size_t way = 0; way < WAY_COUNT; way++) {
-            if (way == 0 && round >= 3) {
-                continue;  // the serial loop's time barely moves
-            }
             for (auto& each : ran) {
                 for (auto& item : each) {
                     item.store(0, std::memory_order_relaxed);
@@ -316,24 +387,23 @@ Cell measure(const Work& shape, unsigned callers, int rounds) {
                 work.indexes = way == POOL ? &indexes : nullptr;
             }
             settle();
-            const std::uint64_t published = trimkit::parallel::counters.publishes.load();
-            const std::uint64_t woken = trimkit::parallel::counters.wakes.load();
-            const std::uint64_t slept = trimkit::parallel::counters.sleeps.load();
-            const std::uint64_t spawned = trimkit::parallel::counters.spawns.load();
-            const std::uint64_t roused = trimkit::parallel::counters.woken.load();
-            const std::uint64_t spun = trimkit::parallel::counters.spin_ns.load();
+            warm_cores();
+            const PoolDid before = pool_did();
             const double cpu = cpu_seconds();
-            const auto start = std::chrono::steady_clock::now();
+            const auto call = [&, way](unsigned c) {
+                CallSpan& span = calls[(way * callers) + c];
+                span.began = std::chrono::steady_clock::now();
+                WAYS[way](works[c]);
+                span.returned = std::chrono::steady_clock::now();
+            };
             std::vector<std::thread> others;
             for (unsigned c = 1; c < callers; c++) {
-                others.emplace_back([&, c, way] { WAYS[way](works[c]); });
+                others.emplace_back(call, c);
             }
-            WAYS[way](works[0]);
+            call(0);
             for (std::thread& other : others) {
                 other.join();
             }
-            const double wall =
-                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
             settle();
             const double used = (cpu_seconds() - cpu) * 1e6;
             for (auto& each : ran) {
@@ -344,34 +414,57 @@ Cell measure(const Work& shape, unsigned callers, int rounds) {
                     }
                 }
             }
-            if (wall < cell.wall_us[way]) {
-                cell.wall_us[way] = wall;
+            if (way == POOL) {
+                const PoolDid after = pool_did();
+                cell.did.publishes += after.publishes - before.publishes;
+                cell.did.wakes += after.wakes - before.wakes;
+                cell.did.sleeps += after.sleeps - before.sleeps;
+                cell.did.spawns += after.spawns - before.spawns;
+                cell.did.woken += after.woken - before.woken;
+                cell.did.spin_ns += after.spin_ns - before.spin_ns;
+                cell.did.wake_ns += after.wake_ns - before.wake_ns;
+            }
+            CallSpan turn = calls[way * callers];
+            for (unsigned c = 1; c < callers; c++) {
+                turn.began = std::min(turn.began, calls[(way * callers) + c].began);
+                turn.returned = std::max(turn.returned, calls[(way * callers) + c].returned);
+            }
+            if (turn.us() < cell.turn_us[way]) {
+                cell.turn_us[way] = turn.us();
                 cell.cpu_us[way] = used;
                 if (way == POOL) {
                     cell.pool_threads = __builtin_popcountll(indexes.load());
-                    cell.publishes = trimkit::parallel::counters.publishes.load() - published;
-                    cell.wakes = trimkit::parallel::counters.wakes.load() - woken;
-                    cell.sleeps = trimkit::parallel::counters.sleeps.load() - slept;
-                    cell.spawns = trimkit::parallel::counters.spawns.load() - spawned;
-                    cell.woken = trimkit::parallel::counters.woken.load() - roused;
-                    cell.spin_ns = trimkit::parallel::counters.spin_ns.load() - spun;
                 }
             }
         }
+        pool_over_serial[round] = -1e300;
+        serial_apart[round] = 0;
+        for (unsigned c = 0; c < callers; c++) {
+            const double before = calls[(SERIAL * callers) + c].us();
+            const double after = calls[(SERIAL_AFTER * callers) + c].us();
+            pool_over_serial[round] =
+                std::max(pool_over_serial[round], calls[(POOL * callers) + c].us() - std::max(before, after));
+            serial_apart[round] = std::max(serial_apart[round], std::abs(before - after));
+        }
     }
+    cell.pool_over_serial_us = median(pool_over_serial);
+    cell.serial_apart_us = median(serial_apart);
     return cell;
 }
 
 // `count` threads spinning in a process of their own, as other work on the
-// machine: so this process's CPU time is still the pool's alone
+// machine: so this process's CPU time is still the pool's alone. What each
+// spins is written where the compiler must leave it: unused, the loop was
+// compiled away, the neighbour ended as it began, and no cell had one (main
+// checks that it is still there at the end)
 pid_t start_neighbour(unsigned count) {
     const pid_t pid = fork();
     if (pid == 0) {
         std::vector<std::thread> spinning;
         for (unsigned n = 0; n < count; n++) {
             spinning.emplace_back([] {
-                for (;;) {
-                    spin(1'000'000);
+                for (volatile std::uint64_t sink = 0;;) {
+                    sink = spin(1'000'000);
                 }
             });
         }
@@ -390,13 +483,6 @@ int main(int argc, char** argv) {
     const unsigned callers = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1;
     const unsigned noise = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 0;
     const double most_serial_ns = argc > 4 ? std::atof(argv[4]) : 2e9;  // NOLINT(cert-err34-c)
-    // one cell alone, as "items,item_ns,skew": what a cell that missed is measured again by
-    std::size_t only_items = 0;
-    double only_ns = 0;
-    int only_skew = -1;
-    if (argc > 5) {
-        std::sscanf(argv[5], "%zu,%lf,%d", &only_items, &only_ns, &only_skew);  // NOLINT(cert-err34-c)
-    }
     calibrate();
     ConditionPool shared(threads);
     condition_pool = &shared;
@@ -410,33 +496,40 @@ int main(int argc, char** argv) {
                 if (skew != 0 && count < 1'000) {
                     continue;
                 }
-                if (only_skew >= 0 && (count != only_items || item_ns != only_ns || skew != only_skew)) {
-                    continue;
-                }
                 const std::vector<std::uint64_t> spins = item_spins(count, item_ns, static_cast<Skew>(skew));
                 const Work shape{count, item_ns, static_cast<Skew>(skew), &spins, nullptr};
-                const Cell cell = measure(shape, callers, 7);
+                const Cell cell = measure(shape, callers);
+                // the serial loop's best of its two turns a round
+                const std::size_t serial_best = cell.turn_us[SERIAL] <= cell.turn_us[SERIAL_AFTER] ? SERIAL : SERIAL_AFTER;
                 std::printf(
-                    "{\"items\": %zu, \"item_ns\": %.0f, \"skew\": \"%s\", \"skew_index\": %d, \"threads\": %u, "
-                    "\"callers\": %u, \"noise\": %u, \"costliest_us\": %.3f, \"serial\": %.1f, \"pool\": %.1f, "
+                    "{\"items\": %zu, \"item_ns\": %.0f, \"skew\": \"%s\", \"threads\": %u, "
+                    "\"callers\": %u, \"noise\": %u, \"costliest_us\": %.3f, \"claim_us\": %.1f, \"serial\": %.1f, "
+                    "\"pool\": %.1f, \"pool_over_serial\": %.1f, \"serial_apart\": %.1f, "
                     "\"spawn\": %.1f, \"cv_static\": %.1f, \"cv_chunks\": %.1f, \"serial_cpu\": %.1f, "
                     "\"pool_cpu\": %.1f, \"spawn_cpu\": %.1f, \"cv_static_cpu\": %.1f, \"cv_chunks_cpu\": %.1f, "
-                    "\"pool_threads\": %d, \"publishes\": %llu, \"wakes\": %llu, \"sleeps\": %llu, "
-                    "\"spawns\": %llu, \"woken\": %llu, \"spin_us\": %.1f, \"wake_cost_us\": %.1f, "
+                    "\"pool_threads\": %d, \"rounds\": %zu, \"publishes\": %llu, \"wakes\": %llu, \"sleeps\": %llu, "
+                    "\"spawns\": %llu, \"woken\": %llu, \"spin_us\": %.1f, \"wake_us\": %.1f, \"wake_cost_us\": %.1f, "
                     "\"rechecks\": %llu}\n",
-                    count, item_ns, SKEW_NAMES[skew], skew, threads, callers, noise, shape.costliest() / 1000,
-                    cell.wall_us[0], cell.wall_us[POOL], cell.wall_us[2], cell.wall_us[3], cell.wall_us[4],
-                    cell.cpu_us[0], cell.cpu_us[POOL], cell.cpu_us[2], cell.cpu_us[3], cell.cpu_us[4],
-                    cell.pool_threads, static_cast<unsigned long long>(cell.publishes),
-                    static_cast<unsigned long long>(cell.wakes), static_cast<unsigned long long>(cell.sleeps),
-                    static_cast<unsigned long long>(cell.spawns), static_cast<unsigned long long>(cell.woken),
-                    static_cast<double>(cell.spin_ns) / 1000, trimkit::parallel::policy::WAKE_COST_NS / 1000,
+                    count, item_ns, SKEW_NAMES[skew], threads, callers, noise, shape.costliest() / 1000,
+                    trimkit::parallel::policy::MIN_CLAIM_NS / 1000, cell.turn_us[serial_best], cell.turn_us[POOL],
+                    cell.pool_over_serial_us, cell.serial_apart_us, cell.turn_us[3], cell.turn_us[4], cell.turn_us[5],
+                    cell.cpu_us[serial_best], cell.cpu_us[POOL], cell.cpu_us[3], cell.cpu_us[4], cell.cpu_us[5],
+                    cell.pool_threads, ROUNDS, static_cast<unsigned long long>(cell.did.publishes),
+                    static_cast<unsigned long long>(cell.did.wakes), static_cast<unsigned long long>(cell.did.sleeps),
+                    static_cast<unsigned long long>(cell.did.spawns), static_cast<unsigned long long>(cell.did.woken),
+                    static_cast<double>(cell.did.spin_ns) / 1000, static_cast<double>(cell.did.wake_ns) / 1000,
+                    trimkit::parallel::policy::WAKE_COST_NS / 1000,
                     static_cast<unsigned long long>(trimkit::parallel::counters.rechecks.load()));  // so far
                 std::fflush(stdout);
             }
         }
     }
     if (neighbour > 0) {
+        // still spinning, or the cells it was for were measured without it
+        if (waitpid(neighbour, nullptr, WNOHANG) != 0) {
+            std::fprintf(stderr, "the noisy neighbour ended before the cells it was for\n");
+            return 1;
+        }
         kill(neighbour, SIGKILL);
         waitpid(neighbour, nullptr, 0);
     }

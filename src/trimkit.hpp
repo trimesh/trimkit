@@ -329,6 +329,10 @@ void in_blocks(std::size_t count, const Body& body) {
 // the one lock there is (parallel.hpp)
 using parallel::Exclusively;
 
+// the schedule every call takes (parallel.hpp, `schedule`): for the tests alone
+using parallel::SERIAL_SCHEDULE;
+using parallel::set_schedule;
+
 // what checked builds (TRIMKIT_CHECKED: every sanitized build and fuzzer)
 // check, ending the process on a promise not kept (parallel.hpp)
 using parallel::CHECKED;
