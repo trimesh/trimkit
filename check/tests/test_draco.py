@@ -263,6 +263,21 @@ def test_attribute_without_components_refused():
         )
 
 
+@pytest.mark.parametrize("bits", [None, 11, 24])
+def test_a_range_too_narrow_to_quantize_is_kept_whole(bits):
+    # found by Atheris: positions one denormal (2.8e-45) apart, which draco
+    # quantizes by dividing by their range: infinite, so every value came out
+    # an int32 out of range, which its decoder refused (and a 32-bit symbol,
+    # which draco-symbol-encoding.patch's `+ 1` hunks once kept in bounds).
+    # Such an attribute is stored losslessly
+    value = np.zeros((10, 3), np.float32)
+    value[0, 0] = np.float32(2.802596928649634e-45)
+    kind = np.array([trimkit.exchange.DracoKind.POSITION], np.int64)
+    buffer = trimkit.exchange.draco_encode(np.zeros((0, 3), np.int64), [value], kind, quantization_bits=bits)
+    faces, by_id = decode_one(buffer)
+    assert faces.shape == (0, 3) and np.array_equal(by_id[0], value)
+
+
 @pytest.mark.parametrize("bits", [0, 1, 8, 14, 22, 24])
 @pytest.mark.parametrize("name", ["POSITION", "TEXCOORD", "COLOR", "GENERIC"])
 def test_quantization_bits_bound_the_error(name, bits):

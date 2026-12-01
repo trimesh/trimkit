@@ -543,6 +543,10 @@ def cmd_tsan(args) -> None:
     build.pytest("-s", "check/tests/test_threads.py", env={"TSAN_OPTIONS": options})
 
 
+# the most lines of a finding's report `harness` keeps: a stack, not a log
+REPORT_LINES = 60
+
+
 def harness(directory: Path, corpus: Path, findings: Path, name: str, options: list[str]) -> str:
     """
     Run one harness and return the lines worth reporting: it finding a crash
@@ -564,8 +568,18 @@ def harness(directory: Path, corpus: Path, findings: Path, name: str, options: l
         text=True,
         check=False,
     )
-    keep = re.compile(r"stat::number_of_executed_units|ERROR|SUMMARY|crash|timeout:")
-    lines = [line for line in result.stdout.splitlines() if keep.search(line)][-2:]
+    output = result.stdout.splitlines()
+    lines = [line for line in output if "stat::number_of_executed_units" in line]
+    # a finding says what it was: the sanitizer's or Python's own report,
+    # from its first line through its SUMMARY, then where its input was
+    # written and the input itself
+    starts = re.compile(r"==\d+==\s*ERROR|runtime error:|Uncaught Python exception|deadly signal")
+    first = next((i for i, line in enumerate(output) if starts.search(line)), None)
+    if first is not None:
+        report = output[first:]
+        last = next((i for i, line in enumerate(report) if line.startswith("SUMMARY")), len(report) - 1)
+        lines += report[: min(last + 1, REPORT_LINES)]
+        lines += [line for line in report if "Test unit written" in line or line.startswith("Base64:")]
     status = f"\n{name}: exit {result.returncode}" if result.returncode else ""
     return "\n".join(f"{name}: {line}" for line in lines) + status
 
@@ -2967,7 +2981,7 @@ def shader(write: bool) -> None:
 # job, and every sdist carries it
 WASI_SDK = Path("/opt/wasi-sdk")
 WABT = Path("/opt/wabt")
-# the most the guest's C may be: 6,997,961 bytes on 2026-11-30, kept small by
+# the most the guest's C may be: 7,007,647 bytes on 2026-11-30, kept small by
 # draco-one-probability-sort.patch (one stable_sort, not 18 rANS copies) and by
 # linking only the sequential mesh encoder (src/sandbox/draco.cpp), so a change
 # that undoes either fails here instead of shipping 2 MB more C in every sdist
@@ -3099,9 +3113,13 @@ CORES = 2
 # And `fuzz`, which measures no time either, and whose pool harness shows an
 # idle respawn (CODE_MUTANTS) only with more than one worker to go idle: at
 # least PLANTED_TEST_CORES, as the suite's planted bugs need, so a 4-core
-# runner checks everything a 32-core machine does
+# runner checks everything a 32-core machine does. And `tsan`, whose
+# test_sequences_of_calls runs four instrumented interpreters at once, each
+# with up to four threads calling: on two cores each ran a quarter as fast or
+# worse, and a slow runner's took longer than their hang budget (gate
+# 46520836742), where on four each has a core
 VERIFY_CORES = min(os.cpu_count() or CORES, max(PLANTED_TEST_CORES, (os.cpu_count() or CORES) // 2))
-HALF_MACHINE = VERIFIES | {"fuzz"}
+HALF_MACHINE = VERIFIES | {"fuzz", "tsan"}
 
 
 def core_count(text: str) -> int:

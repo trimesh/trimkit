@@ -395,6 +395,11 @@ def test_idle_exit_starts_no_thread():
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+# how long one test_sequences_of_calls child may spend calling, its sleeps
+# aside, before it counts as hung (run_python's timeout)
+SEQUENCE_WORK_SECONDS = 300
+
+
 @pytest.mark.timing
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc; forks inside a call (POSIX)")
 def test_sequences_of_calls():
@@ -417,6 +422,14 @@ def test_sequences_of_calls():
         # fastest measured, and finished in the moment between "exiting" and
         # the exit's stop, would answer after it with nothing at fault
         fraction = (slot % 8 + 1) / 10 if kind != "exit" else (slot % 5 + 1) / 10
+        # a hang is a child still running after what it sleeps by design (a
+        # quiet between steps, 8 of them, the drain, at most twice the idle
+        # period, and the Ctrl-C case's 10 s) and SEQUENCE_WORK_SECONDS of
+        # calls: one budget for both once left the slots with the longest
+        # gaps 190 s of work, which a slow runner's TSan stage overran
+        # (gate 46520836742, where every thread was running or asleep on
+        # schedule, process_snapshot showed, none stuck)
+        planned = 8 * gap * idle + 2 * idle + 10
         done = run_python(
             "-W",
             "ignore",
@@ -430,7 +443,7 @@ def test_sequences_of_calls():
             kind,
             str(fraction),
             text=True,
-            timeout=300,
+            timeout=planned + SEQUENCE_WORK_SECONDS,
         )
         return done
 
@@ -564,6 +577,25 @@ def test_workers_follow_affinity_as_it_widens():
     assert done.returncode == 0, done.stderr[-2000:]
     alone, widened = map(int, done.stdout.split())
     assert widened > alone, f"{widened} threads after widening, {alone} on one CPU"
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="reads /proc")
+def test_a_hang_says_where_past_signals():
+    # a child and its forked grandchild asleep with SIGABRT blocked, as a
+    # thread stuck inside a sanitizer's runtime never gets it: the failure
+    # still names both processes and where each thread waits, and the
+    # grandchild holding the pipes doesn't keep the test waiting
+    hang = (
+        "import os, signal, time\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGABRT})\n"
+        "os.fork()\n"
+        "time.sleep(600)\n"
+    )
+    with pytest.raises(pytest.fail.Exception) as failed:
+        run_python("-c", hang, timeout=2)
+    report = str(failed.value)
+    assert report.count("\nprocess ") == 2, report
+    assert report.count("nanosleep") >= 2, report
 
 
 # the drawn schedules each call is held to the serial loop on

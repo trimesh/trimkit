@@ -10,6 +10,7 @@ import functools
 import math
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -33,29 +34,161 @@ LITTLE_ENDIAN = sys.byteorder == "little"
 LITTLE_ENDIAN_ONLY = ("exchange.draco_", "exchange.meshopt_")
 
 
+def process_tree(pid: int) -> list[int]:
+    """`pid` and every process it started, theirs too, as /proc shows them now ([] off Linux)"""
+    proc = Path("/proc")
+    if not (proc / str(pid)).is_dir():
+        return []
+    parents = {}
+    for entry in proc.iterdir():
+        if entry.name.isdigit():
+            try:
+                # its parent is the second field after the ")" closing its name
+                fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if len(fields) > 1:
+                parents[int(entry.name)] = int(fields[1])
+    tree, pending = [], [pid]
+    while pending:
+        current = pending.pop()
+        tree.append(current)
+        pending += [child for child, parent in parents.items() if parent == current]
+    return tree
+
+
+def process_snapshot(pid: int, samples: int = 3) -> str:
+    """
+    Where every thread of `pid` and of every process it started is, as Linux
+    shows it in /proc, with no ptrace and no signal a process could defer:
+    for each process its command line, and for each thread its state, the
+    kernel function it waits in, its system call, and the instructions it was
+    at, by library and offset and named by llvm-symbolizer where the image has
+    it. A running thread shows its instruction only while stopped, so the tree
+    is stopped (SIGSTOP, which the kernel acts on itself), read and continued,
+    `samples` times a tenth of a second apart: a thread spinning shows the
+    loop it spins in. A thread stuck where a signal is never delivered (inside
+    a sanitizer's runtime, where faulthandler can't run) still says where it
+    is. "" off Linux.
+    """
+    proc = Path("/proc")
+
+    def read(path: Path) -> str:
+        try:
+            return path.read_text(errors="replace").strip()
+        except OSError:
+            return "?"
+
+    def tasks(process: int) -> list[Path]:
+        directory = proc / str(process) / "task"
+        try:
+            return sorted(directory.iterdir(), key=lambda t: int(t.name))
+        except OSError:
+            return []
+
+    def state(task: Path) -> str:
+        fields = read(task / "stat").rpartition(")")[2].split()
+        return fields[0] if fields else "?"
+
+    tree = process_tree(pid)
+    # first as they are: who runs and who waits, and in what
+    seen = {
+        (process, task.name): (read(task / "comm"), state(task), read(task / "wchan") or "nothing")
+        for process in tree
+        for task in tasks(process)
+    }
+    # then where each is, stopped: the instruction ends /proc's syscall line
+    # (`-1 sp pc` outside a system call)
+    at: dict[tuple[int, str], list[int]] = {key: [] for key in seen}
+    calls: dict[tuple[int, str], str] = {}
+    for sample in range(samples):
+        for process in tree:
+            with contextlib.suppress(OSError):
+                os.kill(process, signal.SIGSTOP)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and any(
+            state(task) not in ("T", "t", "Z", "X", "?") for process in tree for task in tasks(process)
+        ):
+            time.sleep(0.01)
+        for process in tree:
+            for task in tasks(process):
+                syscall = read(task / "syscall").split()
+                if len(syscall) > 2:
+                    at.setdefault((process, task.name), []).append(int(syscall[-1], 16))
+                    calls.setdefault((process, task.name), " ".join(syscall[:3]))
+        for process in tree:
+            with contextlib.suppress(OSError):
+                os.kill(process, signal.SIGCONT)
+        if sample + 1 < samples:
+            time.sleep(0.1)
+    symbolizer = shutil.which("llvm-symbolizer")
+
+    def named(process: int, pc: int) -> str:
+        for line in read(proc / str(process) / "maps").splitlines():
+            fields = line.split()
+            if len(fields) == 6 and "x" in fields[1]:
+                low, high = (int(n, 16) for n in fields[0].split("-"))
+                if low <= pc < high:
+                    address = pc - low + int(fields[2], 16)
+                    name = ""
+                    if symbolizer is not None:
+                        name = subprocess.run(
+                            [symbolizer, f"--obj={fields[5]}", f"{address:#x}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        ).stdout.split("\n")[0]
+                    place = f"{Path(fields[5]).name}+{address:#x}"
+                    return place + (f" {name}" if name and name != "??" else "")
+        return f"{pc:#x}"
+
+    lines = []
+    for process in tree:
+        lines.append(f"process {process}: {read(proc / str(process) / 'cmdline').replace(chr(0), ' ')[:200]}")
+        for key, (comm, first, wchan) in seen.items():
+            if key[0] == process:
+                places = list(dict.fromkeys(named(process, pc) for pc in at.get(key, [])))
+                lines.append(
+                    f"  thread {key[1]} {comm}: {first}, in {wchan}, syscall {calls.get(key, '?')}, at "
+                    + (" | ".join(places) or "?")
+                )
+    return "\n".join(lines)
+
+
 def run_python(
     *args: str, timeout: float = 600, check: bool = False, **options
 ) -> subprocess.CompletedProcess:
     """
     `python *args` with its output captured, as subprocess.run would run it.
-    A child still running after `timeout` seconds gets SIGABRT first, so its
+    A child still running after `timeout` seconds is snapshotted first, with
+    every process it started (`process_snapshot`), then gets SIGABRT, so its
     faulthandler (on in every child: conftest.py) prints every thread's stack,
-    and the test fails with that stderr: a hang says where it hung. `check`
-    fails the test with the stderr too, not only the exit code.
+    and the test fails with both: a hang says where it hung, even where the
+    signal can't land. `check` fails the test with the stderr too, not only
+    the exit code.
     """
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     with subprocess.Popen([sys.executable, *args], **pipes, **options) as child:
         try:
             out, err = child.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            tree = process_tree(child.pid)
+            snapshot = process_snapshot(child.pid)
             if os.name == "posix":
                 child.send_signal(signal.SIGABRT)
             try:
                 out, err = child.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 child.kill()
+                # and every process it started, which may hold its pipes open
+                for started in tree[1:]:
+                    with contextlib.suppress(OSError):
+                        os.kill(started, signal.SIGKILL)
                 out, err = child.communicate()
-            pytest.fail(f"a child Python was still running after {timeout} s:\n{_tail(err)}")
+            pytest.fail(
+                f"a child Python was still running after {timeout} s:\n{snapshot}\n"
+                f"its stderr, after SIGABRT:\n{_tail(err)}"
+            )
     if check and child.returncode != 0:
         pytest.fail(f"a child Python exited with {child.returncode}:\n{_tail(err)}")
     return subprocess.CompletedProcess(child.args, child.returncode, out, err)
@@ -2522,10 +2655,10 @@ def is_closed(faces: np.ndarray) -> bool:
 def forked_answer(query, expected, seconds: float = 30.0) -> bytes:
     """
     b"1" if a forked child's `query` gives exactly `expected`, b"0" if not,
-    b"" if it raises or hangs. One that hangs gets SIGABRT first, so its
-    faulthandler (conftest.py) prints every thread's stack to the stderr the
-    test shows, then SIGKILL. Python warns about forking with threads alive,
-    which is the point.
+    b"" if it raises or hangs. One that hangs is snapshotted to stderr
+    (`process_snapshot`), then gets SIGABRT, so its faulthandler (conftest.py)
+    prints every thread's stack to the stderr the test shows, then SIGKILL.
+    Python warns about forking with threads alive, which is the point.
     """
     import select
 
@@ -2542,6 +2675,7 @@ def forked_answer(query, expected, seconds: float = 30.0) -> bytes:
     try:
         ready, _, _ = select.select([read], [], [], seconds)
         if not ready:
+            print(process_snapshot(pid), file=sys.stderr, flush=True)
             os.kill(pid, signal.SIGABRT)
             time.sleep(2.0)  # for its faulthandler to write
             os.kill(pid, signal.SIGKILL)
