@@ -62,6 +62,7 @@ import doctest
 import functools
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -436,14 +437,16 @@ def planted_bugs_tested(root: Path) -> bool:
     build = Build(root, "planted")
     report = build.dir / "planted.xml"
 
-    def suite(name: str) -> tuple[str, list[str], str]:
-        # how the suite ended on `name`'s wheel, the tests that failed, and its last line
+    def suite(name: str, verdict: str = "") -> tuple[str, list[str], str]:
+        # how the suite ended on `name`'s wheel, the tests that failed, and its
+        # last line. A bug that names its test runs that test alone: with -x,
+        # another test catching it first would leave the named one unasked
         (wheel,) = (build.dir / "kept" / name).glob("*.whl")
         run(tool("uv"), "pip", "install", "-q", "--python", build.python, "--no-deps", "--reinstall-package",
             "trimkit", wheel)  # fmt: skip
         report.unlink(missing_ok=True)
         command = [build.python, "-m", "pytest", "-q", "-x", "--device-required", f"--junitxml={report}",
-                   *test_files()]  # fmt: skip
+                   *(["-k", verdict] if verdict and verdict != HANG else []), *test_files()]  # fmt: skip
         try:
             tested = subprocess.run(
                 command, cwd=ROOT, capture_output=True, text=True, check=False, timeout=PLANTED_TEST_SECONDS
@@ -468,7 +471,7 @@ def planted_bugs_tested(root: Path) -> bool:
     caught = {}
     for name in code_mutants("test"):
         verdict = CODE_MUTANTS[name].test_verdict
-        ended, failed, last = suite(name)
+        ended, failed, last = suite(name, verdict)
         if verdict == HANG:
             caught[name] = ended == "hung"
         elif ended == "failed":
@@ -1414,11 +1417,48 @@ POOL_CPU_SLACK_US = 50.0
 BENCH_CORES = 8
 
 
+def _bench_bounds(cell: dict) -> dict[str, list[tuple[float, float]]]:
+    """
+    Each turn's time and CPU, as a bound on what that way would take on cores
+    of its own at one item speed: the pool's turns a bound from below, every
+    other way's from above. So a cell misses only on what the pool did, never
+    on what the machine did to one turn and not another, which the bench can't
+    hold still (a busy machine's other work on the bench's cores; the clock,
+    which moves with the whole package's load) but does measure, in each turn
+    (check/bench/parallel.cpp): how long the process's threads waited for a
+    core, and how fast its items ran, against `ref`, the cell's median speed.
+    The pool's turn is given back every microsecond its threads waited, and
+    counted at its items' speed if that was below `ref` (a range a thread
+    waited inside ran no faster than it seems); the others' turns are counted
+    as they were, or at their items' speed if that was above `ref`, with all
+    their threads' waiting taken out of their items' time (they ran no slower
+    than that). On cores the bench has to itself at a steady clock, every
+    turn waits for none and runs at `ref`, and each bound is the turn as timed
+    """
+    speeds = sorted(t[4] / t[3] for turns in cell["turns"].values() for t in turns if t[3] > 0)
+    ref = speeds[len(speeds) // 2] if speeds else 1.0
+    bounds = {}
+    for way, turns in cell["turns"].items():
+        bounds[way] = []
+        for us, cpu, waited, items, work in turns:
+            if way == "pool":
+                scale = min(1.0, work / items / ref) if items > 0 else 1.0
+                bounds[way].append((max(0.0, us - waited) * scale, cpu * scale))
+            else:
+                scale = max(1.0, work / (items - waited) / ref) if items > waited else math.inf
+                bounds[way].append((us * scale, cpu * scale))
+    return bounds
+
+
 def _bench_misses(cell: dict) -> list[str]:
-    # why a cell misses the gate, if it does
-    hand = min(cell["spawn"], cell["cv_static"], cell["cv_chunks"])
+    # why a cell misses the gate, if it does: on the bounds of _bench_bounds,
+    # so a miss is the pool's alone
+    bounds = _bench_bounds(cell)
+    pool = min(t for t, _ in bounds["pool"])
+    pool_cpu = min(c for _, c in bounds["pool"])
+    hand = min(t for way in ("spawn", "cv_static", "cv_chunks") for t, _ in bounds[way])
+    hand_cpu = min(c for way in ("cv_static", "cv_chunks") for _, c in bounds[way])
     tail = POOL_SLACK_US + cell["costliest_us"] + cell["claim_us"]
-    hand_cpu = min(cell["cv_static_cpu"], cell["cv_chunks_cpu"])
     reasons = []
     # Times gate only where the cores are the bench's alone. Beside a
     # neighbour spinning on every core, a thread runs when the system's
@@ -1427,25 +1467,40 @@ def _bench_misses(cell: dict) -> list[str]:
     # on it holds from one run to the next. Those cells' times are printed,
     # and their CPU gates
     timed = cell["noise"] == 0
-    if timed and cell["pool"] > POOL_AGAINST_HAND * hand + tail:
-        reasons.append(f"pool {cell['pool']:.0f} us, best by hand {hand:.0f} us")
-    # against the serial loop call by call, each caller's pool call beside its
-    # own serial loops just before and after: in the median round, no caller's
-    # further over the slower of its two than the tail and what a caller's two
-    # were apart. Only with fewer callers than cores: with one on every core, a
-    # caller arriving after another may find its core given to a worker a
-    # moment before, which the pool can't see (src/parallel.hpp, O1), so there
-    # a call is held to the hand-written pools, which share that, and its time
-    # against the serial loop is printed
-    crowded = cell["callers"] >= cell["threads"]
-    if timed and not crowded and cell["pool_over_serial"] > tail + cell["serial_apart"]:
-        reasons.append(
-            f"a pool call {cell['pool_over_serial']:.0f} us over its caller's serial loop in the median"
-            f" round, where a caller's two serial loops were {cell['serial_apart']:.0f} us apart (pool"
-            f" {cell['pool']:.0f} us, serial {cell['serial']:.0f} us at best)"
+    if timed and pool > POOL_AGAINST_HAND * hand + tail:
+        reasons.append(f"pool {pool:.0f} us, best by hand {hand:.0f} us, at one speed with no core taken")
+    # against the serial loop call by call, the pool's call beside the serial
+    # loops just before and after it: in the median round, no further over the
+    # slower of its two than the tail and what the two were apart. Only with
+    # one caller: with one on every core, a caller arriving after another may
+    # find its core given to a worker a moment before, which the pool can't
+    # see (src/parallel.hpp, O1), so there a call is held to the hand-written
+    # pools, which share that, and its time against the serial loop is printed
+    if timed and cell["callers"] == 1 < cell["threads"]:
+        over = sorted(
+            p[0] - max(b[0], a[0])
+            for p, b, a in zip(bounds["pool"], bounds["serial"], bounds["serial_after"], strict=True)
         )
-    if cell["pool_cpu"] > POOL_CPU_AGAINST_HAND * hand_cpu + POOL_CPU_SLACK_US:
-        reasons.append(f"pool CPU {cell['pool_cpu']:.0f} us, by hand {hand_cpu:.0f} us")
+        apart = sorted(
+            abs(b[0] - a[0])
+            for b, a in zip(cell["turns"]["serial"], cell["turns"]["serial_after"], strict=True)
+        )
+        median_over, median_apart = over[len(over) // 2], apart[len(apart) // 2]
+        if median_over > tail + median_apart:
+            reasons.append(
+                f"the pool's call {median_over:.0f} us over the serial loop in the median round, where its"
+                f" two serial loops were {median_apart:.0f} us apart, at one speed with no core taken"
+            )
+    if pool_cpu > POOL_CPU_AGAINST_HAND * hand_cpu + POOL_CPU_SLACK_US:
+        reasons.append(f"pool CPU {pool_cpu:.0f} us, by hand {hand_cpu:.0f} us, at one speed")
+    # The pool is given back its threads' waits for a core as the machine's
+    # doing; with one caller that holds only while the pool never runs more
+    # threads than there are cores (O1, and the cap), so none queues behind
+    # another of its own. Any turn that did is a miss, whatever its time
+    if cell["callers"] == 1 and cell["pool_threads_most"] > cell["threads"]:
+        reasons.append(
+            f"the pool ran items on {cell['pool_threads_most']} threads, on {cell['threads']} cores"
+        )
     return reasons
 
 
@@ -1472,10 +1527,14 @@ def cmd_bench(args) -> None:
     POOL_CPU_AGAINST_HAND of the persistent pools' CPU plus POOL_CPU_SLACK_US.
     In every cell without the neighbour it must be within POOL_AGAINST_HAND of
     the best hand-written way plus POOL_SLACK_US, the costliest item and one
-    first claim; and, with fewer callers than cores, in its median round no
-    caller's call may be further over that caller's own serial loops, run just
-    before and after, than that tail and what a caller's two serial loops
-    were apart. Each cell is measured once: nothing is measured again.
+    first claim; and, with one caller, in its median round the call may be no
+    further over the serial loops run just before and after it than that tail
+    and what the two were apart. Each turn is held to these as a bound on
+    what it would take on cores of its own at one item speed, from what the
+    machine measurably did to it (_bench_bounds), so a busy machine never
+    makes a miss: it only leaves less to measure. With one caller, the pool
+    may run no more threads than cores, or that waiting would be its own.
+    Each cell is measured once: nothing is measured again.
     Prints each cell, then fails naming every cell that missed, and why.
     `--quick` measures only the cells of at most BENCH_QUICK_SERIAL_NS of
     serial work: the short calls, where scheduling costs show.
@@ -1505,17 +1564,22 @@ def cmd_bench(args) -> None:
                 f"\n{threads} threads, {callers} callers, noise {noise}; woken and spin us are a round's\n"
                 f"{'items':>8} {'item ns':>8} {'skew':>15} {'serial':>10} {'pool':>10} {'over':>7} "
                 f"{'apart':>6} {'best hand':>10} {'pool/best':>9} {'cpu/hand cpu':>12} {'threads':>7} "
-                f"{'woken':>5} {'spin us':>7} {'us/woken':>8}"
+                f"{'woken':>5} {'spin us':>7} {'us/woken':>8} {'waited':>7} {'speeds':>6}"
             )
             for cell in cells:
                 hand = min(cell["spawn"], cell["cv_static"], cell["cv_chunks"])
                 hand_cpu = min(cell["cv_static_cpu"], cell["cv_chunks_cpu"])
+                # what the machine did: the most a turn's threads waited for a
+                # core, and the fastest turn's items' speed over the slowest's
+                turns = [t for each in cell["turns"].values() for t in each]
+                speeds = [t[4] / t[3] for t in turns if t[3] > 0]
                 print(
                     f"{cell['items']:>8} {cell['item_ns']:>8.0f} {cell['skew']:>15} {cell['serial']:>10.0f} "
                     f"{cell['pool']:>10.0f} {cell['pool_over_serial']:>7.0f} {cell['serial_apart']:>6.0f} "
                     f"{hand:>10.0f} {cell['pool'] / hand:>9.2f} {cell['pool_cpu'] / hand_cpu:>12.2f} "
                     f"{cell['pool_threads']:>7} {cell['woken'] / cell['rounds']:>5.1f} "
-                    f"{cell['spin_us'] / cell['rounds']:>7.0f} {_wake_cost_us(cell):>8}"
+                    f"{cell['spin_us'] / cell['rounds']:>7.0f} {_wake_cost_us(cell):>8} "
+                    f"{max(t[2] for t in turns):>7.0f} {max(speeds) / min(speeds):>6.2f}"
                 )
                 woken += cell["woken"]
                 wake_us += cell["wake_us"]
