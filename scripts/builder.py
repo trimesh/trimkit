@@ -555,6 +555,15 @@ class Tools:
     archiver: Path  # llvm-ar, Xcode's libtool or llvm-lib
     profiler: Path  # llvm-profdata, which merges PGO's profiles
     include_path: tuple[Path, ...] = ()  # where clang++ finds <headers> by itself
+    # libFuzzer's runtime, which fuzz harnesses link after their own objects.
+    # -fsanitize=fuzzer links it ahead of them, and the image's copy carries
+    # weak instantiations of the standard library's templates (libFuzzer uses
+    # std::vector<double>) built without _GLIBCXX_SANITIZE_VECTOR: a linker
+    # keeps the first definition it sees, so libFuzzer's
+    # vector<double>::_M_default_append won, a vector grown inside its
+    # capacity kept its new elements poisoned, and ASan called a write the
+    # vector owned a container-overflow (fuzz_triangulate, 2026-11-30)
+    fuzzer: Path | None = None
 
     @classmethod
     def current(cls, platform: Platform, manifest: Manifest, strict: bool = True) -> "Tools":
@@ -614,7 +623,9 @@ class Tools:
                 want, have = (llvm, got) if strict else (llvm.split(".")[0], got.split(".")[0])
                 if have != want:
                     sys.exit(f"{paths[name]} is LLVM {got}, not {compiler}'s {want}")
-        return cls(compiler, paths[archiver], paths[profiler], searched)
+        named = f"libclang_rt.fuzzer-{platform.machine}.a"
+        fuzzer = Path(_output(compiler, f"-print-file-name={named}").strip())
+        return cls(compiler, paths[archiver], paths[profiler], searched, fuzzer if fuzzer.is_file() else None)
 
     @classmethod
     def example(cls, platform: Platform) -> "Tools":
@@ -624,7 +635,8 @@ class Tools:
             "macos": ("clang++", "libtool", "llvm-profdata"),
             "windows": ("clang++.exe", "llvm-lib.exe", "llvm-profdata.exe"),
         }[platform.os]
-        return cls(*(Path("/llvm/bin") / name for name in names))
+        fuzzer = Path("/llvm/lib/libclang_rt.fuzzer.a")
+        return cls(*(Path("/llvm/bin") / name for name in names), fuzzer=fuzzer)
 
 
 @dataclass(frozen=True)
@@ -1202,8 +1214,13 @@ def plan(manifest: Manifest, target: Target) -> str:
 
     # fuzz builds: the libFuzzer harnesses and the seed writers, plain programs
     if config.fuzz:
+        if target.tools.fuzzer is None:
+            sys.exit(f"{target.tools.compiler} has no libFuzzer runtime for {platform.machine}")
+        # libFuzzer's runtime after a harness's own objects, not ahead of them
+        # where -fsanitize=fuzzer puts it (Tools.fuzzer)
+        harness_link = ("-Wl,--whole-archive", str(target.tools.fuzzer), "-Wl,--no-whole-archive")
         for part in manifest.parts.values():
-            programs = [(f"fuzz_{h}", h, ("-fsanitize=fuzzer",)) for h in part.fuzz]
+            programs = [(f"fuzz_{h}", h, harness_link) for h in part.fuzz]
             if part.seeds:
                 programs.append((part.seeds, part.seeds, ()))
             linked = [archives[u.name] for u in part.upstreams if u.name in archives]
