@@ -564,3 +564,33 @@ def test_workers_follow_affinity_as_it_widens():
     assert done.returncode == 0, done.stderr[-2000:]
     alone, widened = map(int, done.stdout.split())
     assert widened > alone, f"{widened} threads after widening, {alone} on one CPU"
+
+
+# the drawn schedules each call is held to the serial loop on
+SCHEDULE_SEEDS = 12
+
+
+def test_answers_are_the_maps():
+    # the hardest promise there is: every public call's answer is a plain
+    # serial loop's, to the bit, whatever the schedule and so whatever the
+    # load. Scheduler.tla holds the pool to running each item once, and to
+    # failing only for a cause its caller sees (S2, R, D); this holds every
+    # binding to an answer that depends on no range's bounds, no thread, and
+    # nothing that ran before. Each call is made as a serial loop, then on
+    # schedules drawn to break whatever depends on one: shared at once, each
+    # claim one item to all that is left, ranges ending out of order
+    import trimkit
+
+    try:
+        for name in sorted(CASES):
+            for size in ("small", "big"):
+                given = CASES[name].arguments(size)
+                for arguments in [] if given is None else [given] if isinstance(given, dict) else given:
+                    trimkit._schedule(-1)
+                    serial = call(name, arguments)
+                    for seed in range(1, SCHEDULE_SEEDS + 1):
+                        trimkit._schedule(seed)
+                        answer = call(name, arguments)
+                        assert same_answers(answer, serial), f"{name} ({size}) on schedule {seed}"
+    finally:
+        trimkit._schedule(0)

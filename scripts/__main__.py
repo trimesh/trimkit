@@ -1786,8 +1786,10 @@ MODEL_MUTATIONS = {
     "worker_claims_grow": ("P5", {"Calls": 1}),
     # a wake that wakes none of the sleepers it asked for
     "wake_wakes_none": ("L1", {"Stall": True}),
+    # a call failed for a thread that couldn't start, which its caller can't see
+    "spawn_failure_fails_job": ("D", {"Calls": 1, "SpawnFails": True}),
 }
-MODEL_PROPERTIES = ["S1", "S2", "S3", "P1", "P2", "R", "X", "E", "B", "P5"]
+MODEL_PROPERTIES = ["S1", "S2", "S3", "P1", "P2", "R", "D", "X", "E", "B", "P5"]
 # no run of TLC takes this long but one that can't end: a model whose state
 # space has no bound (a mutation that bumps the wake for ever) fails here
 MODEL_SECONDS = 3600
@@ -2177,6 +2179,21 @@ CODE_MUTANTS = {
             ),
         ),
         "src/trimkit.cpp",
+    ),
+    # a query's rows put back in the order threads finished their ranges, not
+    # item order: an answer that depends on the schedule, which only a schedule
+    # drawn to differ from the serial loop's shows (test_answers_are_the_maps)
+    "rows_in_finishing_order": PlantedBug(
+        ("test",),
+        (
+            (
+                "        std::sort(chunks_.begin(), chunks_.end(), [](const Chunk* a, const Chunk* b) "
+                "{ return a->begin < b->begin; });\n",
+                "",
+            ),
+        ),
+        "src/trimkit.hpp",
+        test_verdict="test_answers_are_the_maps",
     ),
     # the pool's fork handler never installed: a child keeps its parent's slots, counts and exit gate
     "fork_handler_not_installed": PlantedBug(

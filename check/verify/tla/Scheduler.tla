@@ -24,6 +24,12 @@
 (*       child, whose caller runs alone                                    *)
 (*   R   a call that returned ran every item, or failed, or was stopped    *)
 (*       by its caller's poll                                              *)
+(*   D   a call returns failed or stopped only for a cause its caller can  *)
+(*       see: an item that threw, a fork, the interpreter's exit, or its   *)
+(*       own poll.                                                         *)
+(*       Never for how the threads fell (a thread that couldn't start, a   *)
+(*       worker late or yielding), so with R its answer is every item's,   *)
+(*       whatever the load                                                 *)
 (*   X   no range is claimed once the interpreter's exit closed the gate   *)
 (*       (here a claim is one step; in the C++ its look at the gate comes  *)
 (*       just before its fetch-add, so one that read the gate open may     *)
@@ -306,9 +312,13 @@ CallerWakeSpawn(t, f) ==
         g == [f EXCEPT !.pc = after]
     IN /\ IF f.more > 0 /\ live < f.want
           THEN /\ wanted' = f.want
-               /\ \E r \in SpawnWorker(SetTop(t, g), live): stack' = r[1] /\ live' = r[2]
-          ELSE /\ Go(t, g) /\ UNCHANGED <<wanted, live>>
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, indexes, promised, gate, interrupt, forked, busy>>
+               /\ \E r \in SpawnWorker(SetTop(t, g), live):
+                      /\ stack' = r[1] /\ live' = r[2]
+                      \* spawn_failure_fails_job: a thread that couldn't start fails the call
+                      /\ job' = IF Broken("spawn_failure_fails_job") /\ r[2] = live
+                                THEN [job EXCEPT ![f.j].failed = TRUE, ![f.j].stopped = TRUE] ELSE job
+          ELSE /\ Go(t, g) /\ UNCHANGED <<wanted, live, job>>
+       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, indexes, promised, gate, interrupt, forked, busy>>
 
 CallerWakeSome(t, f) ==
     LET n == f.more - f.spun
@@ -679,6 +689,12 @@ E == \A w \in Workers : \A k \in SlotIds :
 
 \* once the interpreter's exit closes the gate, no range is claimed
 X == \A j \in 1 .. MaxJobs : ~job[j].claimed_after_exit
+
+\* of a call that returned: a forked child's worker stops a job whose caller
+\* the child doesn't have, and which no one there will return
+D == \A j \in 1 .. MaxJobs :
+       job[j].returned /\ (job[j].failed \/ job[j].stopped)
+       => job[j].throw \in job[j].done \/ job[j].forked \/ job[j].refused \/ job[j].interrupted
 
 R == \A j \in 1 .. MaxJobs :
        job[j].returned => job[j].done = 1 .. job[j].count \/ job[j].failed \/ job[j].interrupted

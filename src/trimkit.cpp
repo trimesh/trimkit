@@ -2254,6 +2254,12 @@ Notes
 -----
 Built from: )" TRIMKIT_UPSTREAM ".";
     m.attr("__version__") = TRIMKIT_VERSION;
+    // every call's schedule, so the tests can hold each answer to a plain
+    // map's whatever the schedule (test_threads.py, test_answers_are_the_maps)
+    m.def(
+        "_schedule", [](std::int64_t chosen) { trimkit::set_schedule(chosen); }, nb::arg("chosen"),
+        "Every call's schedule from now: 0 the pool's own, -1 a serial loop, anything else a seed for one "
+        "drawn to break what depends on a schedule. For the tests alone.");
     // a triangle mesh as scenes take them: (n, 3) float64 vertices and
     // (m, 3) int64 faces, the shapes every docstring states
     const nb::object ndarray = nb::module_::import_("numpy.typing").attr("NDArray");

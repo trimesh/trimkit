@@ -164,6 +164,7 @@
 #include <cstdint>
 #include <exception>
 #include <new>
+#include <thread>
 #include <utility>
 #if defined(TRIMKIT_TRACE)
 #include <string_view>
@@ -589,6 +590,31 @@ inline void park(std::atomic<std::uint32_t>& word, std::uint32_t expected, std::
 // check sees of sleeping workers no schedule decides (check/fuzz/parallel.cpp).
 // Let go, the wake is bumped as well as woken, so a worker that read the hold
 // and hasn't slept yet finds the word moved: none sleeps on unbounded
+// The schedule every call takes, for the checks that a call's answer is a
+// plain map's whatever the schedule (check/tests/test_threads.py,
+// test_answers_are_the_maps): 0 the policy's, SERIAL_SCHEDULE the caller's loop
+// alone, anything else a seed for a schedule chosen to break whatever
+// depends on one: every call shared at once, each claim's size drawn (one
+// item to all that is left), and a thread yielding its core now and then
+// after a range, so ranges end out of order. One relaxed load a claim when 0
+constexpr std::int64_t SERIAL_SCHEDULE = -1;
+inline std::atomic<std::int64_t> schedule{0};         // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+inline std::atomic<std::uint64_t> schedule_draws{0};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+// the next of the seed's numbers: splitmix64's, every bit moving every other
+inline std::uint64_t schedule_draw() {
+    std::uint64_t z = static_cast<std::uint64_t>(schedule.load(std::memory_order_relaxed)) +
+                      (schedule_draws.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+    __builtin_mul_overflow(z ^ (z >> 30U), std::uint64_t{0xbf58476d1ce4e5b9ULL}, &z);
+    __builtin_mul_overflow(z ^ (z >> 27U), std::uint64_t{0x94d049bb133111ebULL}, &z);
+    return z ^ (z >> 31U);
+}
+
+inline void set_schedule(std::int64_t chosen) {
+    schedule_draws.store(0, std::memory_order_relaxed);
+    schedule.store(chosen, std::memory_order_relaxed);
+}
+
 inline std::atomic<bool> idle_held{false};  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 inline bool idle_workers_held() {
     if constexpr (COUNTED) {
@@ -847,10 +873,16 @@ inline std::size_t items_left(const RangeJob& job) {
 // `count` at most MAX_ITEMS it never wraps
 inline bool claim_range(RangeJob& job, const policy::Ran& ran, const char* action, std::size_t* begin, std::size_t* end,
                         bool alone = false) {
-    const std::size_t take = least(
+    std::size_t take = least(
         job.count,
         most<std::size_t>(1, policy::claim_items(ran, items_left(job), job.sharing.load(std::memory_order_relaxed),
                                                  job.min_range, alone)));
+    if (schedule.load(std::memory_order_relaxed) > 0) {
+        // half the time a few items, half anything up to all that is left
+        const std::uint64_t draw = schedule_draw();
+        const std::uint64_t most_taken = (draw & 1U) != 0 ? 8 : most<std::size_t>(1, items_left(job));
+        take = least(job.count, most(job.min_range, static_cast<std::size_t>(1 + ((draw >> 1U) % most_taken))));
+    }
     const TraceStep step(action);
     if (job.next.load(std::memory_order_relaxed) >= job.count) {
         return false;
@@ -905,6 +937,9 @@ inline policy::Ran run_range(RangeJob& job, const policy::Ran& ran, std::size_t 
     const auto took = static_cast<double>(platform::monotonic_ns() - start);
     if (failure) {
         fail_job(job, std::move(failure));
+    }
+    if (schedule.load(std::memory_order_relaxed) > 0 && schedule_draw() % 4 == 0) {
+        std::this_thread::yield();  // so ranges end out of order (`schedule`)
     }
     return policy::after_range(ran, took, end - begin);
 }
@@ -1619,7 +1654,8 @@ inline void run_job(RangeJob& job) {
     }
     SharedJob shared(job);
     BusyCaller counted;
-    const std::uint32_t cap = job.count > 1 ? worker_cap() : 0;
+    const std::uint32_t cap =
+        job.count > 1 && schedule.load(std::memory_order_relaxed) != SERIAL_SCHEDULE ? worker_cap() : 0;
     policy::Ran mine;  // what this thread has run of the job
     std::uint32_t helpers = 0;
     std::uint32_t want = 0;
@@ -1707,7 +1743,8 @@ platform::Failure for_each_range(std::size_t count, const Body& body, ItemCost c
     job.run = [](const void* context, std::size_t begin, std::size_t end) {
         (*static_cast<const Body*>(context))(begin, end);
     };
-    job.item_cost = cost;
+    // shared at once, with every helper the items can use, on a drawn schedule
+    job.item_cost = schedule.load(std::memory_order_relaxed) > 0 ? ItemCost::Coarse : cost;
     job.min_range = least(count, most<std::size_t>(1, min_range));  // no claim is ever past `count`
     job.stop_by = stop;
     if (count > 0) {
