@@ -164,7 +164,6 @@
 #include <cstdint>
 #include <exception>
 #include <new>
-#include <thread>
 #include <utility>
 #if defined(TRIMKIT_TRACE)
 #include <string_view>
@@ -603,8 +602,10 @@ inline std::atomic<std::uint64_t> schedule_draws{0};  // NOLINT(cppcoreguideline
 
 // the next of the seed's numbers: splitmix64's, every bit moving every other
 inline std::uint64_t schedule_draw() {
-    std::uint64_t z = static_cast<std::uint64_t>(schedule.load(std::memory_order_relaxed)) +
-                      (schedule_draws.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+    std::uint64_t z = 0;
+    __builtin_mul_overflow(schedule_draws.fetch_add(1, std::memory_order_relaxed), std::uint64_t{0x9e3779b97f4a7c15ULL},
+                           &z);
+    __builtin_add_overflow(z, static_cast<std::uint64_t>(schedule.load(std::memory_order_relaxed)), &z);
     __builtin_mul_overflow(z ^ (z >> 30U), std::uint64_t{0xbf58476d1ce4e5b9ULL}, &z);
     __builtin_mul_overflow(z ^ (z >> 27U), std::uint64_t{0x94d049bb133111ebULL}, &z);
     return z ^ (z >> 31U);
@@ -938,8 +939,12 @@ inline policy::Ran run_range(RangeJob& job, const policy::Ran& ran, std::size_t 
     if (failure) {
         fail_job(job, std::move(failure));
     }
-    if (schedule.load(std::memory_order_relaxed) > 0 && schedule_draw() % 4 == 0) {
-        std::this_thread::yield();  // so ranges end out of order (`schedule`)
+    if (schedule.load(std::memory_order_relaxed) > 0) {
+        // a quarter of ranges wait a while, so ranges end out of order
+        const std::uint64_t draw = schedule_draw();
+        for (std::uint64_t spins = (draw & 3U) == 0 ? (draw >> 2U) % 4096 : 0; spins > 0; spins--) {
+            platform::cpu_relax();
+        }
     }
     return policy::after_range(ran, took, end - begin);
 }

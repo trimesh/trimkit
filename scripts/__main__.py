@@ -173,12 +173,27 @@ class Build:
         return self
 
     def pytest(self, *args, env: dict | None = None, cwd: Path = ROOT) -> None:
-        # sanitizer runs (any `env`) go without ASLR, see `no_aslr`, and
-        # capture only Python's output: a sanitizer reports on the process's
-        # own stderr and then exits, before pytest could show a capture of it
-        sanitized = [*no_aslr(), self.python, "-m", "pytest", "--capture=sys"] if env else []
-        command = sanitized or [self.python, "-m", "pytest"]
-        run(*command, "-q", *args, env=env, cwd=cwd)
+        if not env:
+            run(self.python, "-m", "pytest", "-q", *args, cwd=cwd)
+            return
+        # sanitizer runs (any `env`) go without ASLR, see `no_aslr`. Their
+        # reports go to files, shown here: during a test, conftest.py's
+        # `writes_nothing` holds stderr in a capture, which a process the
+        # sanitizer ends takes with it, so a report there is never seen. Any
+        # report fails the run, as one on stderr failed its test
+        reports = self.dir / "sanitizer-reports"
+        shutil.rmtree(reports, ignore_errors=True)
+        reports.mkdir(parents=True)
+        env = dict(env)
+        for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS"):
+            env[name] = ":".join(filter(None, [env.get(name), f"log_path={reports / 'report'}"]))
+        try:
+            run(*no_aslr(), self.python, "-m", "pytest", "--capture=sys", "-q", *args, env=env, cwd=cwd)
+        finally:
+            for report in sorted(reports.iterdir()):
+                print(f"{report.name}:\n{report.read_text(errors='replace')}", flush=True)
+        if any(reports.iterdir()):
+            sys.exit(f"a sanitizer reported: {sorted(r.name for r in reports.iterdir())}")
 
 
 @functools.cache
