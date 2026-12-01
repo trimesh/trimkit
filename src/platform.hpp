@@ -352,12 +352,9 @@ inline std::uint64_t cpu_quota(const char* directory) {
 }
 #endif
 
-// The CPUs this process may run on now: its affinity, where there is one, and
-// no more than a cgroup's CPU quota allows (`cpu.max` at its cgroup and each
-// one above), which affinity doesn't see: a container limited to 2 CPUs on a
-// 64-core host would otherwise wake 63 workers for them. A syscall and a file
-// read a cgroup level, so the pool reads it at most every 100 ms
-inline std::uint32_t cpus_allowed() {
+// The CPUs this thread may run on now, by its affinity where there is one:
+// one syscall, about a microsecond
+inline std::uint32_t cpus_in_affinity() {
     std::uint32_t count = cpus_online();
 #if defined(__linux__) && !defined(TRIMKIT_GENMC)
     // as many CPUs as the kernel's mask may name: a fixed cpu_set_t holds 1024,
@@ -380,6 +377,18 @@ inline std::uint32_t cpus_allowed() {
             break;
         }
     }
+#endif
+    return count;
+}
+
+// The CPUs a cgroup's CPU quota leaves this process (`cpu.max` at its cgroup
+// and each one above), which affinity doesn't see: a container limited to 2
+// CPUs on a 64-core host would otherwise wake 63 workers for them. A file
+// opened and read a cgroup level: 18 us measured five levels down, and three
+// times that with four threads reading at once
+inline std::uint32_t cpus_in_quota() {
+    std::uint32_t count = cpus_online();
+#if defined(__linux__) && !defined(TRIMKIT_GENMC)
     const std::uint64_t quota = cgroup::least_over_chain(cpu_quota);
     count = quota < count ? static_cast<std::uint32_t>(quota) : count;
 #endif

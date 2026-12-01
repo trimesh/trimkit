@@ -29,8 +29,8 @@
 (*       just before its fetch-add, so one that read the gate open may     *)
 (*       still take its range)                                             *)
 (*   E   an epoch names one job, so a worker skips only a job it drained   *)
-(*   B   `busy` counts each caller's thread inside a call, and each worker *)
-(*       holding a core in a job, and nothing else                         *)
+(*   B   `calling` counts each caller's thread inside a call, and nothing  *)
+(*       else                                                              *)
 (*   P5  a caller that has closed its job waits only for workers each      *)
 (*       holding no more than one first claim of it                        *)
 (* And of every step:                                                      *)
@@ -38,21 +38,21 @@
 (*       live than it wants, or in the chain such a wake started: never    *)
 (*       for nothing, as an exit's replacement once did for a wake served  *)
 (*       long before (a thread is the cost, so this one is checked)        *)
-(*   P4  no thread is set running but onto a free core: a call's wake      *)
-(*       asks for no more helpers than there are cores free as it begins,  *)
-(*       starts a thread or wakes a sleeper only having asked for one, and *)
-(*       a worker takes a core as it joins only with fewer threads busy    *)
-(*       than there are cores (a pool that sized its help by the cores,    *)
-(*       not the cores free, once ran seven threads on four cores for four *)
-(*       callers, each slower than its own serial loop)                    *)
+(*   P4  no helper is set running beside another call: a call's wake asks  *)
+(*       for helpers only if no other call is under way as it begins, and  *)
+(*       starts a thread or wakes a sleeper only having asked for one (a   *)
+(*       pool that sized its help by the cores, whoever else was calling,  *)
+(*       once ran seven threads on four cores for four callers, each       *)
+(*       slower than its own serial loop)                                  *)
 (* A step outside a SlotWord transition's precondition (which the C++'s    *)
 (* checked() asserts) is outside its table's domain, and stops TLC too.    *)
 (* And over every behaviour, each thread taking its steps fairly:          *)
 (*   L1  every call returns                                                *)
 (* How many workers a call wants, and when, is speed, not safety: that is  *)
 (* measured (`uv run scripts bench`, the fuzzer's counters), and a free    *)
-(* choice here. That it sets none running without a free core is P4, and   *)
-(* that a worker with no core gives its job up is a step here (Yield).     *)
+(* choice here: a wake may ask for none whenever it likes. That it asks    *)
+(* for none beside another call is P4, and that a worker gives its job up  *)
+(* beside one is a step here (Yield).                                      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences, SlotWordTable
 
@@ -60,7 +60,6 @@ CONSTANTS
     Callers,     \* threads calling the pool
     Calls,       \* calls each makes, one after another
     Cap,         \* the most workers (worker_cap)
-    Cpus,        \* the cores threads run items on: Cap + 1 in the C++; more is a machine that is never full
     FirstClaim,  \* the most items a first claim takes (policy::claim_items, of a thread that has run none)
     NSlots,      \* slots jobs are shared from (SLOTS)
     Items,       \* items in each call a caller makes
@@ -95,9 +94,9 @@ VARIABLES
     gate,       \* the exit gate has closed
     interrupt,  \* Ctrl-C pending
     forked,     \* how many times the process has forked: after one, this is a child
-    busy        \* threads inside calls: callers, and workers holding a core
+    calling     \* the calls under way: the callers' threads inside one
 
-vars == <<slot, job, jobs, stack, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+vars == <<slot, job, jobs, stack, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 NoDrain == [s \in SlotIds |-> 0]
 
@@ -105,15 +104,15 @@ CallerFrame(j, pc) ==
     [kind |-> "caller", pc |-> pc, j |-> j, k |-> 0, b |-> 0, e |-> 0, helpers |-> 0, want |-> 0,
      epoch |-> 0, seen |-> 0, observed |-> 0, joined |-> FALSE, drained |-> NoDrain, drained_job |-> NoDrain,
      closed |-> FALSE,
-     \* gone: a fork wiped the slot this frame published or joined. counted: a
-     \* worker holding a core, in `busy`; yielded: one that gave its job up for want of one
-     \* more: the helpers a wake asks for
-     spun |-> 0, bumped |-> 0, top |-> TRUE, gone |-> FALSE, counted |-> FALSE, yielded |-> FALSE, more |-> 0]
+     \* gone: a fork wiped the slot this frame published or joined. yielded:
+     \* a worker that gave its job up beside another call. more: the helpers
+     \* a wake asks for
+     spun |-> 0, bumped |-> 0, top |-> TRUE, gone |-> FALSE, yielded |-> FALSE, more |-> 0]
 WorkerFrame ==
     [kind |-> "worker", pc |-> "Start", j |-> 0, k |-> 1, b |-> 0, e |-> 0, helpers |-> 0, want |-> 0,
      epoch |-> 0, seen |-> 0, observed |-> 0, joined |-> FALSE, drained |-> NoDrain, drained_job |-> NoDrain,
      closed |-> FALSE,
-     spun |-> 0, bumped |-> 0, top |-> FALSE, gone |-> FALSE, counted |-> FALSE, yielded |-> FALSE, more |-> 0]
+     spun |-> 0, bumped |-> 0, top |-> FALSE, gone |-> FALSE, yielded |-> FALSE, more |-> 0]
 
 \* helpers: the helpers a job has, as its caller counts them (RangeJob's sharing, less the caller)
 NewJob(count, nest, throw) ==
@@ -130,7 +129,7 @@ Init ==
     /\ wake = 0 /\ spinning = 0 /\ live = 0 /\ wanted = 0
     /\ indexes = [w \in Workers |-> 0]
     /\ promised = [w \in Workers |-> 0]
-    /\ gate = FALSE /\ interrupt = Interrupt /\ forked = 0 /\ busy = 0
+    /\ gate = FALSE /\ interrupt = Interrupt /\ forked = 0 /\ calling = 0
 
 ----------------------------------------------------------------------------
 \* small updates
@@ -201,29 +200,29 @@ RunItem(t, f, after) ==
 ----------------------------------------------------------------------------
 \* the caller: run_job's CallerStep
 
-\* a call begins: its thread counted busy, unless it is already (a call from
-\* inside a body). Then it claims, or publishes at once (Coarse, wanting any
+\* a call begins: its thread counted, unless the call is made from inside
+\* another's body. Then it claims, or publishes at once (Coarse, wanting any
 \* number of helpers, or with workers spinning, wanting none)
 CallerEnter(t, f) ==
-    /\ busy' = IF f.top THEN busy + 1 ELSE busy
+    /\ calling' = IF f.top THEN calling + 1 ELSE calling
     /\ \/ Go(t, [f EXCEPT !.pc = "Claim"])
        \/ Cap > 0 /\ \E want \in 0 .. Cap : Go(t, [f EXCEPT !.pc = "Publish", !.want = want, !.more = want])
     /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
 
 \* none left: a call that never published has nothing to close
-CallerClaim(t, f) == Claim(t, f, IF f.k = 0 THEN "Return" ELSE "Close") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
-CallerClaimStore(t, f) == ClaimStore(t, f) /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+CallerClaim(t, f) == Claim(t, f, IF f.k = 0 THEN "Return" ELSE "Close") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
+CallerClaimStore(t, f) == ClaimStore(t, f) /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerRun(t, f) ==
     /\ RunItem(t, f, "Decide")
-    /\ UNCHANGED <<slot, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* the nested call returned: the item it ran in is done
 CallerRunNested(t, f) ==
     LET next == IF f.b + 1 = f.e THEN [f EXCEPT !.pc = "Decide", !.b = f.b + 1] ELSE [f EXCEPT !.pc = "Run", !.b = f.b + 1]
     IN /\ job' = [Touch(f.j) EXCEPT ![f.j].done = @ \cup {f.b}, ![f.j].twice = @ \/ f.b \in job[f.j].done]
        /\ Go(t, next)
-       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* wake_helpers' first step: the bump (wake_counts_live_first: the live count;
 \* wake_reads_spinning_first: the spinning count)
@@ -242,7 +241,7 @@ CallerDecide(t, f) ==
                     THEN [f EXCEPT !.pc = IF f.k # 0 THEN FirstWakeStep ELSE "Publish", !.want = want,
                                    !.helpers = helpers, !.more = want - helpers]
                     ELSE [f EXCEPT !.pc = "Claim"])
-       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, forked, busy>>
+       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, forked, calling>>
 
 \* try_publish: reserve a free slot under the next epoch, the caller counted
 CallerPublish(t, f) ==
@@ -257,31 +256,31 @@ CallerPublish(t, f) ==
                    IN /\ slot' = SetWord(slot, s, w)
                       /\ Go(t, [f EXCEPT !.pc = "PublishStore", !.k = s, !.epoch = w.epoch])
        /\ (free = {} => UNCHANGED slot)
-       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerPublishStore(t, f) ==
     /\ slot' = [slot EXCEPT ![f.k].job = f.j]
     /\ Go(t, [f EXCEPT !.pc = "PublishOpen"])
-    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerPublishOpen(t, f) ==
     /\ slot' = SetWord(slot, f.k, Opened(Word(f.k)))
     /\ Go(t, [f EXCEPT !.pc = FirstWakeStep])
-    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-\* wake_helpers: ask for no more helpers than there are cores free
-\* (wake_ignores_busy: for all it wants), count them and bump the wake, read
-\* the spinning count, start a worker if too few are live, then wake as many
-\* sleepers as the spinning ones won't cover
-FreeCores == IF busy < Cpus THEN Cpus - busy ELSE 0
+\* wake_helpers: ask for the helpers it wants, or for none, and for none
+\* beside another call (wake_ignores_calls: or for all it wants), count them
+\* and bump the wake, read the spinning count, start a worker if too few are
+\* live, then wake as many sleepers as the spinning ones won't cover
+OnlyCall == calling <= 1
 CallerWake(t, f) ==
-    LET more == IF f.more < FreeCores \/ Broken("wake_ignores_busy") THEN f.more ELSE FreeCores
-    IN /\ wake' = wake + 1
+    \E more \in IF OnlyCall \/ Broken("wake_ignores_calls") THEN {0, f.more} ELSE {0} :
+       /\ wake' = wake + 1
        /\ job' = [job EXCEPT ![f.j].helpers = @ + more]
        /\ Go(t, [f EXCEPT !.bumped = wake + 1, !.more = more, !.want = f.helpers + more,
                           !.pc = IF Broken("wake_reads_spinning_first") THEN "WakeSpawn"
                                  ELSE IF Broken("wake_counts_live_first") THEN "WakeSome" ELSE "WakeSpinning"])
-       /\ UNCHANGED <<slot, jobs, calls, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, jobs, calls, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* every worker counted as spinning now is counted on to see this caller's
 \* bump: the one it made, or (wake_reads_spinning_first) the one it will
@@ -291,7 +290,7 @@ CallerWakeSpinning(t, f) ==
                                        ELSE promised[w]]
     /\ Go(t, [f EXCEPT !.pc = IF Broken("wake_reads_spinning_first") THEN "Wake"
                               ELSE IF Broken("wake_counts_live_first") THEN "Wake" ELSE "WakeSpawn", !.spun = spinning])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, gate, interrupt, forked, calling>>
 
 CallerWakeSpawn(t, f) ==
     LET after == IF Broken("wake_counts_live_first") THEN "Wake" ELSE "WakeSome"
@@ -300,7 +299,7 @@ CallerWakeSpawn(t, f) ==
           THEN /\ wanted' = f.want
                /\ \E r \in SpawnWorker(SetTop(t, g), live): stack' = r[1] /\ live' = r[2]
           ELSE /\ Go(t, g) /\ UNCHANGED <<wanted, live>>
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerWakeSome(t, f) ==
     LET n == f.more - f.spun
@@ -310,7 +309,7 @@ CallerWakeSome(t, f) ==
     IN /\ \E ws \in SUBSET asleep:
               /\ Cardinality(ws) <= IF n > 0 THEN n ELSE 0  \* at most n: the kernel wakes what is asleep
               /\ stack' = woken(SetTop(t, [f EXCEPT !.pc = "Claim", !.helpers = f.want, !.bumped = 0]), ws)
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* close_job: no more joins, and the caller out; wait if workers are inside.
 \* In a forked child the slot is no longer this job's, and no worker exists
@@ -323,7 +322,7 @@ CallerClose(t, f) ==
           ELSE /\ slot' = SetWord(slot, f.k, Closed(before))
                /\ Go(t, [f EXCEPT !.pc = IF waits THEN "CloseCheck" ELSE "Return", !.epoch = before.epoch,
                                   !.closed = TRUE])
-       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkersGone(f) == slot[f.k].active = 0 \/ (slot[f.k].epoch # f.epoch /\ ~Broken("wait_ignores_epoch"))
 
@@ -331,20 +330,20 @@ WorkersGone(f) == slot[f.k].active = 0 \/ (slot[f.k].epoch # f.epoch /\ ~Broken(
 \* sleep that compares `left` first
 CallerCloseCheck(t, f) ==
     /\ Go(t, [f EXCEPT !.pc = IF WorkersGone(f) THEN "Return" ELSE "CloseLoadLeft"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerCloseLoadLeft(t, f) ==
     /\ Go(t, [f EXCEPT !.pc = IF Broken("wait_checks_count_first") THEN "ClosePark" ELSE "CloseRecheck",
                        !.seen = slot[f.k].left])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerCloseRecheck(t, f) ==
     /\ Go(t, [f EXCEPT !.pc = IF WorkersGone(f) THEN "Return" ELSE "ClosePark"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 CallerClosePark(t, f) ==
     /\ Go(t, [f EXCEPT !.pc = IF slot[f.k].left # f.seen THEN "CloseCheck" ELSE "CloseSleep"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* the call returns what it ran into: the fork (T5), or the exit before every
 \* item was claimed; then its caller thread makes its next call
@@ -359,7 +358,7 @@ CallerCloseReturn(t, f) ==
                /\ calls' = [calls EXCEPT ![t] = @ - 1]
                /\ stack' = Push(popped, t, CallerFrame(jobs + 1, "Enter"))
           ELSE /\ job' = ended /\ stack' = popped /\ UNCHANGED <<jobs, calls>>
-       /\ busy' = IF f.top THEN busy - 1 ELSE busy
+       /\ calling' = IF f.top THEN calling - 1 ELSE calling
        /\ UNCHANGED <<slot, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
 
 ----------------------------------------------------------------------------
@@ -376,13 +375,13 @@ WorkerStart(t, f) ==
        /\ IF live < wanted
           THEN \E r \in SpawnWorker(SetTop(t, g), live): stack' = r[1] /\ live' = r[2]
           ELSE Go(t, g) /\ UNCHANGED live
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, promised, gate, interrupt, forked, calling>>
 
 \* the wake read before looking, then each slot's word
 WorkerScan(t, f) ==
     /\ Go(t, [f EXCEPT !.pc = "ScanSlot", !.k = 1, !.observed = wake, !.joined = FALSE])
     /\ promised' = [promised EXCEPT ![t] = 0]
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, gate, interrupt, forked, calling>>
 
 WorkerScanSlot(t, f) ==
     /\ IF f.k > NSlots
@@ -390,7 +389,7 @@ WorkerScanSlot(t, f) ==
        ELSE IF slot[f.k].open /\ slot[f.k].epoch # f.drained[f.k]
             THEN Go(t, [f EXCEPT !.pc = "Join", !.epoch = slot[f.k].epoch])
             ELSE Go(t, [f EXCEPT !.k = f.k + 1])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* join_job: one more inside the job published as the epoch seen, if still open
 WorkerJoin(t, f) ==
@@ -398,41 +397,36 @@ WorkerJoin(t, f) ==
        THEN /\ slot' = SetWord(slot, f.k, Joined(Word(f.k)))
             /\ Go(t, [f EXCEPT !.pc = "JoinLoad"])
        ELSE /\ Go(t, [f EXCEPT !.pc = "ScanSlot", !.k = f.k + 1]) /\ UNCHANGED slot
-    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-\* counted, so the slot holds this epoch's job; and busy, if a core is free
-\* (join_ignores_busy: or if none is)
+\* counted, so the slot holds this epoch's job
 WorkerJoinLoad(t, f) ==
-    LET free == busy < Cpus \/ Broken("join_ignores_busy")
-    IN /\ busy' = IF free THEN busy + 1 ELSE busy
-       /\ Go(t, [f EXCEPT !.pc = "Claim", !.j = slot[f.k].job, !.joined = TRUE, !.counted = free])
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
+    /\ Go(t, [f EXCEPT !.pc = "Claim", !.j = slot[f.k].job, !.joined = TRUE])
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-\* a worker with no core gives its job up: it took none as it joined, or more
-\* threads are busy than there are cores, and it takes itself out of their
-\* count. One fewer shares the job, as its caller counts them. A worker that
-\* holds a core may claim all the same: `busy` is a hint
+\* a worker gives its job up beside another call: one fewer shares the job,
+\* as its caller counts them. It may claim all the same: `calling` is a hint,
+\* read a moment before the claim
 WorkerYield(t, f) ==
-    /\ ~f.counted \/ busy > Cpus
-    /\ busy' = IF f.counted THEN busy - 1 ELSE busy
+    /\ ~OnlyCall
     /\ job' = [Touch(f.j) EXCEPT ![f.j].helpers = IF @ > 0 THEN @ - 1 ELSE 0]
-    /\ Go(t, [f EXCEPT !.pc = "Leave", !.counted = FALSE, !.yielded = TRUE])
-    /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
+    /\ Go(t, [f EXCEPT !.pc = "Leave", !.yielded = TRUE])
+    /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-WorkerClaim(t, f) == f.counted /\ Claim(t, f, "Leave") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
-WorkerClaimStore(t, f) == ClaimStore(t, f) /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+WorkerClaim(t, f) == Claim(t, f, "Leave") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
+WorkerClaimStore(t, f) == ClaimStore(t, f) /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkerRun(t, f) ==
     /\ RunItem(t, f, "Claim")
-    /\ UNCHANGED <<slot, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkerRunNested(t, f) ==
     LET next == IF f.b + 1 = f.e THEN [f EXCEPT !.pc = "Claim", !.b = f.b + 1] ELSE [f EXCEPT !.pc = "Run", !.b = f.b + 1]
     IN /\ job' = [Touch(f.j) EXCEPT ![f.j].done = @ \cup {f.b}, ![f.j].twice = @ \/ f.b \in job[f.j].done]
        /\ Go(t, next)
-       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-\* leave_job: never touching the job again, and out of the busy count; the
+\* leave_job: never touching the job again; the
 \* last out of a closed job bumps `left` and wakes its caller. In a forked
 \* child the slot is no longer that job's, and is left alone. A worker that
 \* found nothing left looks at the next slot, and not at this job again; one
@@ -442,13 +436,12 @@ AfterLeave(f) == IF f.yielded THEN [f EXCEPT !.pc = "Park", !.yielded = FALSE]
 WorkerLeave(t, f) ==
     LET before == Word(f.k)
         last == ~f.gone /\ ~before.open /\ before.active = 1
-        out == [f EXCEPT !.j = 0, !.gone = FALSE, !.counted = FALSE,
+        out == [f EXCEPT !.j = 0, !.gone = FALSE,
                          !.drained[f.k] = IF f.yielded THEN @ ELSE f.epoch,
                          !.drained_job[f.k] = IF f.yielded THEN @ ELSE f.j]
     IN /\ slot' = IF f.gone THEN slot ELSE SetWord(slot, f.k, Left(before))
-       /\ busy' = IF f.counted THEN busy - 1 ELSE busy
        /\ Go(t, IF last THEN [out EXCEPT !.pc = "LeaveBump"] ELSE AfterLeave(out))
-       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
+       /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 LeaveWakes(st, k) ==
     [c \in Threads |-> IF st[c] # <<>> /\ st[c][Len(st[c])].pc = "CloseSleep" /\ st[c][Len(st[c])].k = k
@@ -457,7 +450,7 @@ LeaveWakes(st, k) ==
 WorkerLeaveBump(t, f) ==
     /\ slot' = [slot EXCEPT ![f.k].left = @ + 1]
     /\ stack' = LeaveWakes(SetTop(t, AfterLeave(f)), f.k)
-    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* park_worker: counted spinning, it looks at the wake while it spins (or
 \* not at all, out of budget), then out of the count, then a sleep that
@@ -465,23 +458,23 @@ WorkerLeaveBump(t, f) ==
 WorkerPark(t, f) ==
     /\ spinning' = spinning + 1
     /\ Go(t, [f EXCEPT !.pc = "ParkSpin"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkerParkSpin(t, f) ==
     /\ \/ /\ wake # f.observed
           /\ Go(t, [f EXCEPT !.pc = "ParkSpinSaw"])
        \/ Go(t, [f EXCEPT !.pc = "ParkSpinDone"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkerParkSpinSaw(t, f) ==
     /\ spinning' = spinning - 1
     /\ Go(t, [f EXCEPT !.pc = "Scan"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 WorkerParkSpinDone(t, f) ==
     /\ spinning' = spinning - 1
     /\ Go(t, [f EXCEPT !.pc = "ParkCompare"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* the sleep's compare, which the kernel makes with it
 WorkerParkCompare(t, f) ==
@@ -489,7 +482,7 @@ WorkerParkCompare(t, f) ==
           /\ Go(t, [f EXCEPT !.pc = "ParkSleep"])
        \/ /\ wake # f.observed
           /\ Go(t, [f EXCEPT !.pc = "Scan"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
 \* idle long enough: its index given back, then out of the live count, then
 \* a last look at the wake, which a caller may have bumped after counting it
@@ -498,7 +491,7 @@ WorkerExit(t, f) ==
     /\ indexes' = [indexes EXCEPT ![t] = 0]
     /\ live' = live - 1
     /\ Go(t, [f EXCEPT !.pc = "ExitRecheck"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, promised, gate, interrupt, forked, calling>>
 
 WorkerExitRecheck(t, f) ==
     LET held == {indexes[w] : w \in Workers} \ {0}
@@ -515,21 +508,21 @@ WorkerExitRecheck(t, f) ==
                     /\ Go(t, [f EXCEPT !.pc = "Scan"])
                ELSE stack' = Pop(stack, t) /\ UNCHANGED <<live, indexes>>
        /\ promised' = [promised EXCEPT ![t] = 0]
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, gate, interrupt, forked, busy>>
+       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, wanted, gate, interrupt, forked, calling>>
 
 \* an idle worker may exit once asleep
 MayExit(f) == IdleExit /\ f.pc = "ParkSleep"
 
-\* a thread counted in `busy`: a caller's from its call's first step to its
-\* return, a worker's while it holds a core
-Busy(t) == stack[t] # <<>> /\ IF stack[t][1].kind = "caller" THEN stack[t][1].pc # "Enter" ELSE stack[t][1].counted
+\* a thread counted in `calling`: a caller's, from its call's first step to
+\* its return
+InCall(t) == stack[t] # <<>> /\ stack[t][1].kind = "caller" /\ stack[t][1].pc # "Enter"
 
 ----------------------------------------------------------------------------
 \* the environment: fork, the interpreter's exit
 
 \* child_after_fork, in the child of a fork by thread t: only t is left. Every
 \* slot is freed under a new epoch; every job t had shared fails; the job t
-\* is inside as a worker stops; no thread but t is busy; and t's frames that
+\* is inside as a worker stops; the one call left is t's, if it has one; and t's frames that
 \* published or joined see the fork (fork_generation) and leave the slots alone
 ChildAfterFork(t) ==
     LET Shared(f) == f.kind = "caller" /\ f.k # 0
@@ -554,7 +547,7 @@ ChildAfterFork(t) ==
        /\ indexes' = [w \in Workers |-> IF w = t THEN indexes[w] ELSE 0]
        /\ promised' = [w \in Workers |-> 0]
        /\ spinning' = 0 /\ wanted' = 0 /\ gate' = FALSE /\ forked' = forked + 1
-       /\ busy' = IF Busy(t) THEN 1 ELSE 0
+       /\ calling' = IF InCall(t) THEN 1 ELSE 0
        /\ UNCHANGED <<jobs, wake, interrupt>>
 
 \* inside a body (Run), or in a caller's poll: between ranges (Decide), or
@@ -567,13 +560,13 @@ Forking(t) == Fork /\ forked < 2 /\ stack[t] # <<>> /\ Top(t).pc \in {"Run", "De
 ParkTimeout(t) ==
     /\ stack[t] # <<>> /\ Top(t).pc = "ParkSleep"
     /\ Go(t, [Top(t) EXCEPT !.pc = "ParkCompare"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 CloseTimeout(t) ==
     /\ stack[t] # <<>> /\ Top(t).pc = "CloseSleep"
     /\ Go(t, [Top(t) EXCEPT !.pc = "CloseCheck"])
-    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+    /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, calling>>
 
-ExitGateClose == AtExit /\ ~gate /\ gate' = TRUE /\ UNCHANGED <<slot, job, jobs, stack, calls, wake, spinning, live, wanted, indexes, promised, interrupt, forked, busy>>
+ExitGateClose == AtExit /\ ~gate /\ gate' = TRUE /\ UNCHANGED <<slot, job, jobs, stack, calls, wake, spinning, live, wanted, indexes, promised, interrupt, forked, calling>>
 
 ----------------------------------------------------------------------------
 
@@ -647,9 +640,7 @@ P1 == \A w \in Workers :
 
 Waking == {"PublishStore", "PublishOpen", "Wake", "WakeSpinning", "WakeSpawn", "WakeSome"}
 Leaving == \E w \in Workers : stack[w] # <<>> /\ Top(w).pc = "ExitRecheck"
-\* (with more callers and workers than cores a job may be left to its caller,
-\* every core busy: that is P4's, and no wake is lost by it)
-P2 == SpawnFails \/ forked > 0 \/ Callers + Cap > Cpus \/
+P2 == SpawnFails \/ forked > 0 \/
       \A t \in Threads : \A i \in 1 .. Len(stack[t]) :
         LET f == stack[t][i] IN
         (f.kind = "caller" /\ f.k # 0 /\ ~f.closed /\ job[f.j].helpers > 0 /\ f.pc \notin Waking
@@ -668,7 +659,7 @@ X == \A j \in 1 .. MaxJobs : ~job[j].claimed_after_exit
 R == \A j \in 1 .. MaxJobs :
        job[j].returned => job[j].done = 1 .. job[j].count \/ job[j].failed \/ job[j].interrupted
 
-B == busy = Cardinality({t \in Threads : Busy(t)})
+B == calling = Cardinality({t \in Threads : InCall(t)})
 
 \* a caller that has closed its job waits for the workers inside it, each of
 \* which holds no more of it than one first claim: the wait is that long,
@@ -690,17 +681,15 @@ P3 == [][ \/ Starting' \subseteq Starting
                               /\ live < Top(t).want
           \/ Starting # {} /\ live < wanted ]_vars
 
-\* no thread is set running but onto a free core. A call's wake asks, as it
-\* begins, for no more helpers than there are cores free; it starts a thread,
-\* or wakes a sleeper, only having asked for one; and a worker takes a core as
-\* it joins only with fewer threads busy than there are cores
+\* no helper is set running beside another call. A call's wake asks for
+\* helpers only if no other call is under way as it begins; and it starts a
+\* thread, or wakes a sleeper, only having asked for one
 Stepping(t, pc) == /\ stack[t] # <<>> /\ Top(t).kind = "caller" /\ Top(t).pc = pc
                    /\ stack'[t] # <<>> /\ stack'[t] # stack[t]
 Woken == \E w \in Workers : /\ stack[w] # <<>> /\ Top(w).pc = "ParkSleep"
                             /\ stack'[w] # <<>> /\ stack'[w][Len(stack'[w])].pc = "ParkCompare"
-P4 == [][ /\ \A t \in Threads : Stepping(t, "Wake") => stack'[t][Len(stack'[t])].more <= FreeCores
+P4 == [][ /\ \A t \in Threads : Stepping(t, "Wake") /\ stack'[t][Len(stack'[t])].more > 0 => OnlyCall
           /\ \A t \in Threads : Stepping(t, "WakeSpawn") /\ live' > live => Top(t).more > 0
-          /\ \A t \in Threads : Stepping(t, "WakeSome") /\ Woken => Top(t).more > 0
-          /\ (\E w \in Workers : ~Busy(w) /\ Busy(w)') => busy < Cpus ]_vars
+          /\ \A t \in Threads : Stepping(t, "WakeSome") /\ Woken => Top(t).more > 0 ]_vars
 
 =============================================================================

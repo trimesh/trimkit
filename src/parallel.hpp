@@ -35,10 +35,10 @@
 // cores), more than many calls take, and an even split leaves every thread
 // waiting on the slowest when items cost unevenly, as real meshes do. This
 // pool keeps its threads, runs a call alone until it has run a wake-up's
-// worth of items, wakes as many helpers as the work left pays for and there
-// are cores free for, and hands out smaller ranges near the end (the policy,
-// below the constants). With a caller on every core each call runs alone, as
-// the serial loop would. Idle workers sleep, using no CPU, and exit after 10
+// worth of items, wakes as many helpers as the work left pays for, and hands
+// out smaller ranges near the end (the policy, below the constants). Helpers
+// are for a call that is alone: threads that call at once each run their own
+// loop, as the serial loop would. Idle workers sleep, using no CPU, and exit after 10
 // seconds. `scripts bench` fails if it loses to the serial loop or the best of
 // three pools written by hand (check/bench/parallel.cpp), or uses much more
 // CPU, in any case it measures.
@@ -55,8 +55,8 @@
 //     ChunkList. Its waits return at once, so it can't see a lost wake.
 //   - check/verify/tla: TLC checks the protocol as a model, in every
 //     interleaving at small sizes: two callers, nesting, slot reuse, idle
-//     exit, fork and the exit, alone and together, and that no thread is set
-//     running but onto a free core (O1). Then it replays logs of
+//     exit, fork and the exit, alone and together, and that no helper is
+//     asked for beside another call (O1). Then it replays logs of
 //     this code running (TRIMKIT_TRACE) and must find the model allows every
 //     step: the model is held to the code, not only the code to the model.
 //   - check/fuzz/parallel.cpp, under AddressSanitizer: real threads at real
@@ -98,8 +98,8 @@
 // Which thread runs which range, in what order, how big the ranges are, or
 // how many threads help: these change from call to call, and only the speed
 // depends on them, unless the body lets its answer depend on them. A call may
-// get no help at all: it never does while as many threads are inside calls as
-// there are cores.
+// get no help at all: it never does beside another call, or straight after
+// calls that were beside each other.
 //
 // That a child forked during a call can go on: POSIX lets a child of a
 // threaded process only exec or exit, as the others may have been inside
@@ -229,7 +229,11 @@ constexpr std::uint32_t POLL_MS = 50;  // a waiting caller polls for Ctrl-C this
 constexpr std::size_t SLOTS = platform::MODEL_CHECKING ? 2 : 4;
 constexpr std::size_t WORKER_STACK = std::size_t{8} << 20;  // a main thread's stack: musl's 128 KB has overflowed
 constexpr std::uint32_t MAX_THREAD_SLOTS = 1024;            // thread indexes there can be (thread_slots)
-constexpr std::int64_t CAP_REFRESH_NS = 100'000'000;        // the CPUs this process may use, read at most this often
+// the CPUs this process may use are read at most this often: its affinity, a
+// syscall, and its cgroups' quota, files, which costs a call more than a wake
+// does and is moved by whoever runs the container, seconds apart at the least
+constexpr std::int64_t CAP_REFRESH_NS = 100'000'000;
+constexpr std::int64_t QUOTA_REFRESH_NS = 10'000'000'000;
 // the most items one call takes: each thread in a job (at most MAX_THREAD_SLOTS)
 // may move `next` on by up to `count` after it last saw items left, so this
 // keeps `next`, 64 bits everywhere, from wrapping (claim_range): 2^53 items,
@@ -258,13 +262,7 @@ constexpr bool too_many_items(std::uint64_t count) { return count > MAX_ITEMS; }
 //      cost at most the work they share, and a call at most cap x 2C (a dear
 //      or stalled first range can overstate the work). Decided after each of
 //      the caller's ranges, from what is left then. Coarse wants every helper
-//      the items can use, at once. Beside other threads inside calls, C is
-//      CROWDED_WAKE_COST_NS here and in W1: a core that looks free (O1) may be
-//      one a caller has just returned on and is still running on, or is about
-//      to call from, and waking a worker onto it cost its caller tens of
-//      microseconds, against 1 alone (`scripts bench`, us/woken). At 5 us,
-//      callers that came and went a moment apart woke helpers for their last
-//      few items, and each lost to its own serial loop.
+//      the items can use, at once.
 //   W3 An idle thread spins at most C, then sleeps: spin-then-block.
 //   C1 A claim is at least min_range and 1, and at most that or half an even
 //      share of what is left: guided self-scheduling, so the last claims are
@@ -277,20 +275,31 @@ constexpr bool too_many_items(std::uint64_t count) { return count > MAX_ITEMS; }
 //      A worker's is always a first claim, MIN_CLAIM_NS of items. There is no
 //      stealing, so a claim is its thread's to finish, and the caller waits at
 //      the end for each worker inside one: what it waits for is then the
-//      smallest claim there is, and the claims that grow are its own.
-//   O1 No thread is set running items but onto a free core. `busy` counts the
-//      threads inside calls: a caller for the whole of its outermost call, a
-//      worker while it holds a core in a job. A call wakes or starts at most
-//      as many workers as cores are free, the cap + 1 less `busy`. A worker
-//      takes a core only when one is free, and gives it up at its next claim
-//      once more threads are busy than there are cores: out of the job, asleep
-//      with no spin, and one fewer sharing the job, so its caller wakes
-//      another when a core is free again. So with a caller on every core a
-//      call shares nothing, wakes no one and waits for no one: the serial
-//      loop. And no call is slower than the serial loop by more than a wake,
-//      its costliest item and one first claim. `busy` is a hint, relaxed: a
-//      stale count costs speed for a moment, and nothing of T1 to T5 reads
-//      it. Cores other processes keep busy are not counted.
+//      smallest claim there is, and the claims that grow are its own. A
+//      caller with no helper and none to be had (O1, or one core) has no one
+//      to share with: its claims aim as long as it has already run, to
+//      ALONE_CLAIM_NS, and take all that is left when that is less. Its call
+//      is then the serial loop and a dozen claims, and once it may have
+//      helpers again it shares what is left within as long as it has run.
+//   O1 Helpers are for a call that is alone. `calling` counts the calls under
+//      way: each caller's thread, for the whole of its outermost call. A call
+//      wakes or starts workers only while it is the only one, and a worker
+//      gives its job up at its next claim once a second is under way: out of
+//      the job, asleep with no spin, and one fewer sharing it. And calls that
+//      come in company go on alone: once a call has found another under way,
+//      no call wakes a helper until one has returned that found none
+//      (`crowded`). So threads that call at once each run the serial loop and
+//      a dozen claims, the first to call included. It is this blunt because
+//      the pool cannot see a thread that is about to call. Four callers a
+//      few microseconds apart on four cores, measured: the first, alone for
+//      a moment, woke workers onto the cores the others were starting on;
+//      the system then kept two callers on one core for 1 to 5 ms of a 10 ms
+//      call, in most rounds, whether or not the workers left at once. Waking
+//      only onto cores counted free did no better, as the count is of calls
+//      begun. The cost: two threads that call at once on 32 cores each use
+//      one, and so does the call after them. `calling` and `crowded` are
+//      hints, relaxed: a stale one costs speed for a moment, and nothing of
+//      T1 to T5 reads them.
 // The cap is the CPUs this process may use (affinity, narrowed by any cgroup
 // quota) less the caller, read at most every CAP_REFRESH_NS (worker_cap).
 // None of this is proved, but O1's steps, which the model checks and the
@@ -298,11 +307,13 @@ constexpr bool too_many_items(std::uint64_t count) { return count > MAX_ITEMS; }
 // fuzzer's counters measure the rest
 namespace policy {
 
-constexpr double WAKE_COST_NS = 5'000;           // C
-constexpr double CROWDED_WAKE_COST_NS = 25'000;  // C beside other threads inside calls (W2)
-constexpr double TIMED_NS = 2'000;               // the shortest range timed as itself: 100 reads of a fast clock
+constexpr double WAKE_COST_NS = 5'000;   // C
+constexpr double TIMED_NS = 2'000;       // the shortest range timed as itself: 100 reads of a fast clock
 constexpr double MIN_CLAIM_NS = 4'000;   // a contended claim costs 100-350 ns (`scripts bench`), under 9% of this
 constexpr double MAX_CLAIM_NS = 50'000;  // claims grow to this, so they are rare
+// and to this for a caller with no one to share with (C1): the longest it goes
+// without polling its Stop, or looking for a core that has come free
+constexpr double ALONE_CLAIM_NS = POLL_MS * 1e6;
 
 // What one thread has run of one job: its ranges' time and items, and its
 // last range's time per item (0: none yet), an overstatement when it was short
@@ -320,52 +331,44 @@ constexpr Ran after_range(Ran ran, double took_ns, std::size_t items) {
     return Ran{ran.ns + most(0.0, took_ns), ran.items + items, most(TIMED_NS, took_ns) / static_cast<double>(items)};
 }
 
-// How many items the thread's next claim takes (C1)
-constexpr std::size_t claim_items(Ran ran, std::size_t left, std::uint32_t sharing, std::size_t min_range) {
+// How many items the thread's next claim takes (C1). `alone`: the caller's,
+// with no helper and no core free for one
+constexpr std::size_t claim_items(Ran ran, std::size_t left, std::uint32_t sharing, std::size_t min_range,
+                                  bool alone = false) {
     const std::size_t share = most<std::size_t>(1, left / (2 * std::size_t{most(1U, sharing)}));
     std::size_t take = 1;
     if (ran.item_ns > 0) {
-        const double by_time = least(MAX_CLAIM_NS, most(MIN_CLAIM_NS, ran.ns)) / ran.item_ns;
-        // half an even share, or MIN_CLAIM_NS of items while that many are left
+        const double by_time = least(alone ? ALONE_CLAIM_NS : MAX_CLAIM_NS, most(MIN_CLAIM_NS, ran.ns)) / ran.item_ns;
+        // half an even share, or MIN_CLAIM_NS of items while that many are
+        // left; all that is left, with no one to share it with
         const double cap =
-            most(static_cast<double>(share), least(MIN_CLAIM_NS / ran.item_ns, static_cast<double>(left)));
+            alone ? static_cast<double>(left)
+                  : most(static_cast<double>(share), least(MIN_CLAIM_NS / ran.item_ns, static_cast<double>(left)));
         take = by_time >= cap ? static_cast<std::size_t>(cap) : most<std::size_t>(1, static_cast<std::size_t>(by_time));
     }
     return most(take, min_range);
 }
 
-// What a wake is taken to cost a call that shares its job between `sharing`
-// threads, with `busy` threads inside calls: more beside threads not its own (W2)
-constexpr double wake_cost_ns(std::uint32_t busy, std::uint32_t sharing) {
-    return busy > sharing ? CROWDED_WAKE_COST_NS : WAKE_COST_NS;
-}
-
-// How many helpers a call wants now, its caller having run `caller`, with a
-// wake costing `wake_ns` (W1, W2)
+// How many helpers a call wants now, its caller having run `caller` (W1, W2)
 // cppcheck-suppress passedByValue ; three fields, and constexpr: it inlines away
-constexpr std::uint32_t helpers_wanted(ItemCost cost, Ran caller, std::size_t left, std::uint32_t cap,
-                                       double wake_ns = WAKE_COST_NS) {
+constexpr std::uint32_t helpers_wanted(ItemCost cost, Ran caller, std::size_t left, std::uint32_t cap) {
     const auto room = static_cast<std::uint32_t>(least<std::size_t>(cap, left > 0 ? left - 1 : 0));
     if (cost == ItemCost::Coarse || room == 0) {
         return room;
     }
-    if (!(caller.ns >= wake_ns) || caller.items == 0) {
+    if (!(caller.ns >= WAKE_COST_NS) || caller.items == 0) {
         return 0;  // and NaN
     }
     const double work_left = caller.ns / static_cast<double>(caller.items) * static_cast<double>(left);
-    return static_cast<std::uint32_t>(least(static_cast<double>(room), work_left / (2 * wake_ns)));
+    return static_cast<std::uint32_t>(least(static_cast<double>(room), work_left / (2 * WAKE_COST_NS)));
 }
 
 // Whether a call shares its job before running anything: Coarse, or workers
 // already spinning, which join for no wake (wanting none, by W1), and only
-// with `free` cores for them to run on (O1)
-constexpr bool share_at_once(ItemCost cost, std::uint32_t spinning, std::uint32_t free) {
-    return free > 0 && (cost == ItemCost::Coarse || spinning > 0);
+// the one call there is (O1)
+constexpr bool share_at_once(ItemCost cost, std::uint32_t spinning, bool only_call) {
+    return only_call && (cost == ItemCost::Coarse || spinning > 0);
 }
-
-// The cores no thread is running items on, of the `cores` this process may
-// use, with `busy` threads inside calls (O1)
-constexpr std::uint32_t free_cores(std::uint32_t cores, std::uint32_t busy) { return cores > busy ? cores - busy : 0; }
 
 // How long an idle worker spins before it sleeps (W3), and a caller before it
 // sleeps waiting on workers inside their last claims, two first claims long.
@@ -377,13 +380,6 @@ static_assert(helpers_wanted(ItemCost::Measured, Ran{WAKE_COST_NS - 1, 1'000, 1e
 static_assert(helpers_wanted(ItemCost::Measured, Ran{WAKE_COST_NS, 10, 0}, 41, 255) == 2, "W2: 20.5 us left, 2C each");
 static_assert(helpers_wanted(ItemCost::Measured, Ran{1e12, 1, 0}, 2, 255) == 1, "W2: no more than the items left");
 static_assert(helpers_wanted(ItemCost::Coarse, Ran{}, 5, 3) == 3 && helpers_wanted(ItemCost::Coarse, Ran{}, 5, 9) == 4);
-static_assert(wake_cost_ns(1, 1) == WAKE_COST_NS && wake_cost_ns(4, 4) == WAKE_COST_NS, "W2: alone with its helpers");
-static_assert(wake_cost_ns(2, 1) == CROWDED_WAKE_COST_NS && wake_cost_ns(5, 4) == CROWDED_WAKE_COST_NS,
-              "W2: beside others");
-static_assert(helpers_wanted(ItemCost::Measured, Ran{WAKE_COST_NS, 10, 0}, 41, 255, wake_cost_ns(2, 1)) == 0 &&
-                  helpers_wanted(ItemCost::Measured, Ran{CROWDED_WAKE_COST_NS, 10, 0}, 41, 255, wake_cost_ns(2, 1)) ==
-                      2,
-              "W1, W2: beside others, at their dearer wake");
 static_assert(spin_ns() <= WAKE_COST_NS, "W3");
 static_assert(claim_items(Ran{}, 0, 1, 1) == 1 && claim_items(Ran{}, 100, 1, 7) == 7, "C1: never empty, min_range");
 static_assert(claim_items(Ran{1e9, 0, 100}, 1'000, 4, 1) == 125, "C1: half an even share");
@@ -391,12 +387,8 @@ static_assert(claim_items(Ran{0, 0, 100}, 160, 8, 1) == 40, "C1: never under MIN
 static_assert(after_range(Ran{}, 10, 4).item_ns == TIMED_NS / 4, "a short range overstates its cost");
 static_assert(claim_items(Ran{0, 0, 100}, 1'000'000, 1, 1) == 40 && claim_items(Ran{0, 0, 1e6}, 1'000'000, 1, 1) == 1,
               "C1: a first claim is MIN_CLAIM_NS of items, or one");
-static_assert(!share_at_once(ItemCost::Measured, 0, 7) && !share_at_once(ItemCost::Coarse, 1, 0));
-static_assert(free_cores(4, 1) == 3 && free_cores(4, 4) == 0 && free_cores(4, 9) == 0,
-              "O1: a core is free or it isn't");
-static_assert(!share_at_once(ItemCost::Coarse, 3, free_cores(4, 4)) &&
-                  helpers_wanted(ItemCost::Coarse, Ran{}, 1'000, free_cores(4, 4)) == 0,
-              "O1: a caller on every core shares nothing");
+static_assert(!share_at_once(ItemCost::Measured, 0, true) && share_at_once(ItemCost::Measured, 1, true));
+static_assert(!share_at_once(ItemCost::Coarse, 3, false), "O1: beside another call, a call shares nothing");
 
 }  // namespace policy
 
@@ -434,7 +426,6 @@ struct PoolCounters {
     std::atomic<std::uint64_t> spawns{0};     // worker threads started
     std::atomic<std::uint64_t> woken{0};      // sleeping workers woken, as the system counts them
     std::atomic<std::uint64_t> wake_ns{0};    // time callers spent in the system call that woke them
-    std::atomic<std::uint64_t> claims{0};     // ranges handed out
     std::atomic<std::uint64_t> spin_ns{0};    // time idle workers spent spinning before they slept or saw a wake
     std::atomic<std::uint64_t> rechecks{0};   // callers that slept RECHECK_MS through their last worker's leave
 };
@@ -484,7 +475,7 @@ struct RangeJob {
     std::atomic<std::uint64_t> next{0};  // the first item not yet handed out
     // what the caller measured an item to cost, in sixteenths of a ns (0: not
     // yet), and how many threads share the job as its caller counts them:
-    // itself and each helper it woke, less each that gave up its core (O1). A
+    // itself and each helper it woke, less each that gave the job up (O1). A
     // worker that joins starts from both, then measures its own ranges
     std::atomic<std::uint64_t> item_cost_16{0};
     std::atomic<std::uint32_t> sharing{1};
@@ -555,20 +546,25 @@ struct WorkerPool {
     std::atomic<std::uint32_t> wanted{0};            // how many workers the last wake wanted
     std::atomic<std::uint32_t> cap{0};               // the most workers: CPUs this process may use, less 1
     std::atomic<std::int64_t> cap_read_at{0};        // when `cap` was last read from the system (0: never)
-    // threads inside calls: callers, and workers holding a core in a job (O1).
-    // A line of its own, as every call writes it
-    alignas(64) std::atomic<std::uint32_t> busy{0};
+    std::atomic<std::uint32_t> quota{0};             // the CPUs the cgroups' quota allows
+    std::atomic<std::int64_t> quota_read_at{0};      // when `quota` was last read (0: never)
+    // the calls there are: the threads inside one, each counted for its
+    // outermost (O1). A line of its own, as every call writes it
+    alignas(64) std::atomic<std::uint32_t> calling{0};
+    // whether calls come in company: one found another under way, and none
+    // has returned since that found none (O1)
+    std::atomic<bool> crowded{false};
 };
 inline WorkerPool pool;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
-// whether this thread is counted in `pool.busy`: a caller inside a call, or a
-// worker holding a core. A call from inside a body finds it set, and counts
+// whether this thread is inside a call, as its caller or as a worker in its
+// job: a call it makes from there, inside a body, is no other call, and counts
 // nothing
-inline thread_local bool this_thread_busy = false;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+inline thread_local bool inside_a_call = false;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
-// The cores no thread is running items on (O1): a hint, as `busy` is
-inline std::uint32_t cores_free() {
-    return policy::free_cores(pool.cap.load(std::memory_order_relaxed) + 1, pool.busy.load(std::memory_order_relaxed));
-}
+// Whether at most one call is under way, and whether that call may have
+// helpers: only if calls don't come in company (O1). Hints, as the counts are
+inline bool only_call() { return pool.calling.load(std::memory_order_relaxed) <= 1; }
+inline bool may_have_helpers() { return only_call() && !pool.crowded.load(std::memory_order_relaxed); }
 
 // How long a caller with no Stop sleeps, waiting for its workers, before it
 // looks again. The last worker out wakes it, so this never comes: checked
@@ -615,8 +611,8 @@ inline void hold_idle_workers(bool hold) {
 // which check/verify/tla/SchedulerTrace.tla replays. Anywhere else a step is nothing
 
 // One step as logged: its thread, its action, what it took (a range, a count),
-// and every slot word and `left`, the wake, spinning, live and busy counts
-// after it
+// and every slot word and `left`, the wake, spinning and live counts and the
+// calls there are after it
 struct TraceRecord {
     std::uint32_t thread = 0;
     const char* action = nullptr;
@@ -626,7 +622,7 @@ struct TraceRecord {
     std::uint32_t wake = 0;
     std::uint32_t spinning = 0;
     std::uint32_t live = 0;
-    std::uint32_t busy = 0;
+    std::uint32_t calling = 0;
 };
 
 // The log, which check/verify/tla/trace.cpp provides, and the lock each step holds
@@ -675,7 +671,7 @@ public:
             record.wake = pool.wake.load(std::memory_order_relaxed);
             record.spinning = pool.spinning.load(std::memory_order_relaxed);
             record.live = pool.live.load(std::memory_order_relaxed);
-            record.busy = pool.busy.load(std::memory_order_relaxed);
+            record.calling = pool.calling.load(std::memory_order_relaxed);
             // its last step, unless it stayed: its number is free
             if (action_ == std::string_view("WorkerExitRecheck") && took_[0] == 0) {
                 trace_log.workers &= ~(std::uint64_t{1} << (trace_thread - trace_log.callers - 1));
@@ -809,18 +805,24 @@ inline void give_thread_index() {
 }
 
 // The most workers: the CPUs this process may use, less the caller, and room
-// for every worker's index. Read from the system at most every CAP_REFRESH_NS,
-// as it costs a syscall and a cgroup file each level up, where affinity and
-// quotas rarely move. So a change takes effect within that, and a worker
-// started inside it keeps the affinity of the thread that started it (as
-// every new thread does) until it exits idle
+// for every worker's index. The affinity is read from the system at most
+// every CAP_REFRESH_NS and the quota every QUOTA_REFRESH_NS, where both rarely
+// move. So a change takes effect within that, and a worker started inside it
+// keeps the affinity of the thread that started it (as every new thread does)
+// until it exits idle
 inline std::uint32_t worker_cap() {
     const std::int64_t now = platform::monotonic_ns();
     const std::int64_t read_at = pool.cap_read_at.load(std::memory_order_relaxed);
     if (read_at != 0 && now - read_at < CAP_REFRESH_NS) {
         return pool.cap.load(std::memory_order_relaxed);
     }
-    const std::uint32_t cap = least(platform::cpus_allowed(), thread_slots()) - 1;
+    const std::int64_t quota_read_at = pool.quota_read_at.load(std::memory_order_relaxed);
+    if (quota_read_at == 0 || now - quota_read_at >= QUOTA_REFRESH_NS) {
+        pool.quota.store(platform::cpus_in_quota(), std::memory_order_relaxed);
+        pool.quota_read_at.store(now, std::memory_order_relaxed);
+    }
+    const std::uint32_t allowed = least(platform::cpus_in_affinity(), pool.quota.load(std::memory_order_relaxed));
+    const std::uint32_t cap = least(allowed, thread_slots()) - 1;
     pool.cap.store(cap, std::memory_order_relaxed);
     pool.cap_read_at.store(now, std::memory_order_relaxed);
     return cap;
@@ -840,12 +842,12 @@ inline std::size_t items_left(const RangeJob& job) {
 // every claim moves `next` on and the job ends (T2, T3). `next` passes `count`
 // only by the takes in flight, one a thread and none more than `count`, so with
 // `count` at most MAX_ITEMS it never wraps
-inline bool claim_range(RangeJob& job, const policy::Ran& ran, const char* action, std::size_t* begin,
-                        std::size_t* end) {
+inline bool claim_range(RangeJob& job, const policy::Ran& ran, const char* action, std::size_t* begin, std::size_t* end,
+                        bool alone = false) {
     const std::size_t take = least(
         job.count,
-        most<std::size_t>(
-            1, policy::claim_items(ran, items_left(job), job.sharing.load(std::memory_order_relaxed), job.min_range)));
+        most<std::size_t>(1, policy::claim_items(ran, items_left(job), job.sharing.load(std::memory_order_relaxed),
+                                                 job.min_range, alone)));
     const TraceStep step(action);
     if (job.next.load(std::memory_order_relaxed) >= job.count) {
         return false;
@@ -865,7 +867,6 @@ inline bool claim_range(RangeJob& job, const policy::Ran& ran, const char* actio
     *begin = static_cast<std::size_t>(first);
     *end = *begin + least(take, job.count - *begin);
     step.took(*begin + 1, *end + 1);  // the model numbers items from 1
-    count(counters.claims);
     return true;
 }
 
@@ -930,8 +931,8 @@ inline thread_local RangeJob* joined_job = nullptr;  // NOLINT(cppcoreguidelines
 // In a forked child, whose one thread is the one that forked: every worker,
 // and every other caller, belonged to the parent. So every slot is freed
 // under a new epoch, every job the forking thread had shared fails (T5), the
-// job it was inside as a worker stops, and no thread but it is busy. That
-// thread still has those calls
+// job it was inside as a worker stops, and the only call there is is the
+// forking thread's own, if it was a caller. That thread still has those calls
 // on its stack: each sees platform::fork_generation() has moved since it
 // published or joined, and leaves the slots alone (SharedJob, worker_main)
 inline void child_after_fork() {
@@ -951,7 +952,9 @@ inline void child_after_fork() {
     pool.wanted.store(0, std::memory_order_relaxed);
     pool.spinning.store(0, std::memory_order_relaxed);
     pool.cap_read_at.store(0, std::memory_order_relaxed);
-    pool.busy.store(this_thread_busy ? 1 : 0, std::memory_order_relaxed);
+    pool.quota_read_at.store(0, std::memory_order_relaxed);
+    pool.calling.store(inside_a_call && joined_job == nullptr ? 1 : 0, std::memory_order_relaxed);
+    pool.crowded.store(false, std::memory_order_relaxed);
     for (std::atomic<std::uint64_t>& word : held_indexes) {
         word.store(0, std::memory_order_relaxed);
     }
@@ -1023,16 +1026,12 @@ inline bool join_job(JobSlot& slot, std::uint64_t seen) {
     return false;
 }
 
-// This worker out of the slot's job, which it never touches again, and out of
-// the busy count if it was `busy`, its core free before its caller can see it
-// gone; the last out of a closed job wakes its caller
-inline void leave_job(JobSlot& slot, bool busy) {
+// This worker out of the slot's job, which it never touches again; the last
+// out of a closed job wakes its caller
+inline void leave_job(JobSlot& slot) {
     SlotWord before;
     {
         const TraceStep step("WorkerLeave");
-        if (busy) {
-            pool.busy.fetch_sub(1, std::memory_order_relaxed);
-        }
         // release: pairs with close_job's and workers_gone's acquire, so what
         // this worker wrote happens before its caller returns (T1)
         before = SlotWord{slot.word.fetch_sub(SlotWord::LEAVE, std::memory_order_release)};
@@ -1157,6 +1156,11 @@ public:
 
     bool published() const { return slot_ != nullptr; }
 
+    // whether a worker is inside the job now: a hint, as it may join or leave next
+    bool helped() const {
+        return slot_ != nullptr && SlotWord{slot_->word.load(std::memory_order_relaxed)}.active() > 1;
+    }
+
     // closed, then no worker left inside. A poll that throws while it waits
     // leaves the slot closed, and the destructor waits out the rest. In a
     // forked child the slot is no longer this job's, and no worker exists
@@ -1223,9 +1227,9 @@ inline bool spawn_worker() {
     return true;
 }
 
-// Up to `more` more helpers for `job`, which has `helpers`: no more than
-// there are cores free as the wake begins, so no thread is started and no
-// sleeper woken but for a free core (O1: Scheduler.tla, P4). The wake is
+// Up to `more` more helpers for `job`, which has `helpers`: none if another
+// call is under way as the wake begins, so no thread is started and no
+// sleeper woken beside one (O1: Scheduler.tla, P4). The wake is
 // bumped first, so a worker scanning or spinning sees the job; then only as
 // many sleepers are woken as spinning workers won't cover. Both counts are
 // read after the bump, sequentially consistent, and each worker leaves its
@@ -1236,9 +1240,9 @@ inline bool spawn_worker() {
 inline void wake_helpers(RangeJob& job, std::uint32_t helpers, std::uint32_t more) {
     {
         const TraceStep step("CallerWake");
-        more = least(more, cores_free());
+        more = may_have_helpers() ? more : 0;
         step.took(more);
-        // as its caller counts them: a helper that gives up its core takes itself off (worker_main)
+        // as its caller counts them: a helper that gives the job up takes itself off (worker_main)
         job.sharing.fetch_add(more, std::memory_order_relaxed);
         pool.wake.fetch_add(1, std::memory_order_seq_cst);  // pairs with park_worker's, Holding's decrements
     }
@@ -1332,10 +1336,10 @@ inline bool park_worker(std::uint32_t observed, std::int64_t idle_until, double 
 enum class WorkerStep : std::uint8_t {
     Start,  // started: the next of a spawn chain started, if the wake wants more
     Scan,   // read the wake, then look at each slot for an open job not already drained
-    Join,   // counted into that job, and busy if a core is free
-    Claim,  // the next range of it, a first claim at this worker's own measure, if it has a core
+    Join,   // counted into that job
+    Claim,  // the next range of it, a first claim at this worker's own measure, while there is one call
     Run,    // that range, timed
-    Yield,  // no core for it (O1): out of the job, which may have items yet, to sleep with no spin
+    Yield,  // another call is under way (O1): out of the job, which may have items yet, to sleep with no spin
     Leave,  // nothing left to claim: out of the job, which this worker never touches again
     Park,   // nothing joined: spin, then sleep until the wake moves
     Exit,   // idle long enough: out of the count, and gone unless the wake moved
@@ -1343,15 +1347,13 @@ enum class WorkerStep : std::uint8_t {
 
 // A worker thread: joins any open job, takes ranges until none are left,
 // leaves, and waits for the wake to move when no job has work (T3: it joins
-// only from Scan, holding nothing). It runs items only while it holds a core
-// (O1): one it takes as it joins, if any is free, and gives up at its next
-// claim once more threads are busy than there are cores. Idle for
-// IDLE_EXIT_MS since it started or last left a job, it leaves the live count,
+// only from Scan, holding nothing). It claims only while there is one call
+// (O1): once a second is under way it gives the job up at its next claim. Idle
+// for IDLE_EXIT_MS since it started or last left a job, it leaves the live count,
 // then looks at the wake once more: one a caller bumped before reading the
 // count may have counted it, so it counts itself again and looks, rather than
 // go or start another. However it ends, idle or unwinding in a body, it
-// leaves the job it is in, gives back its core and its index, and leaves the
-// live count
+// leaves the job it is in, gives back its index, and leaves the live count
 inline void* worker_main(void* /*unused*/) {
     platform::name_this_thread();
     if (!take_thread_index()) {
@@ -1364,26 +1366,14 @@ inline void* worker_main(void* /*unused*/) {
         JobSlot* slot = nullptr;       // the slot it is inside, if any
         std::uint32_t generation = 0;  // the fork generation it joined in
         bool counted = true;           // in the live count, holding a thread index
-        // counted busy, if a core is free (O1)
-        static void take_core() {
-            std::uint32_t busy = pool.busy.load(std::memory_order_relaxed);
-            while (!this_thread_busy && policy::free_cores(pool.cap.load(std::memory_order_relaxed) + 1, busy) > 0) {
-                this_thread_busy = pool.busy.compare_exchange_strong(busy, busy + 1, std::memory_order_relaxed);
-            }
-        }
-        // Whether this worker gives `job` up for want of a core (O1): it never
-        // took one, or more threads are busy than there are cores and it takes
-        // itself out of their count. Then one fewer shares the job, as its
-        // caller counts them, which wakes another once a core is free
+        // Whether this worker gives `job` up because a second call is under
+        // way (O1). Then one fewer shares the job, as its caller counts them,
+        // which wakes another once it is the only call again
         static bool yields(RangeJob& job) {
             const TraceStep step("WorkerYield");
-            std::uint32_t busy = pool.busy.load(std::memory_order_relaxed);
-            while (this_thread_busy) {
-                if (busy <= pool.cap.load(std::memory_order_relaxed) + 1) {
-                    step.skip();  // it keeps its core, which is no step
-                    return false;
-                }
-                this_thread_busy = !pool.busy.compare_exchange_strong(busy, busy - 1, std::memory_order_relaxed);
+            if (only_call()) {
+                step.skip();  // it claims on, which is no step
+                return false;
             }
             std::uint32_t sharing = job.sharing.load(std::memory_order_relaxed);
             while (sharing > 1 &&
@@ -1391,15 +1381,12 @@ inline void* worker_main(void* /*unused*/) {
             }
             return true;
         }
-        // out of its job, and of the busy count; in a forked child the slot is
-        // no longer that job's
+        // out of its job; in a forked child the slot is no longer that job's
         void leave() {
             joined_job = nullptr;
-            const bool busy = std::exchange(this_thread_busy, false);
+            inside_a_call = false;
             if (generation == platform::fork_generation()) {
-                leave_job(*slot, busy);
-            } else if (busy) {
-                pool.busy.fetch_sub(1, std::memory_order_relaxed);
+                leave_job(*slot);
             }
             slot = nullptr;
         }
@@ -1483,12 +1470,12 @@ inline void* worker_main(void* /*unused*/) {
                 {
                     const TraceStep traced("WorkerJoinLoad");
                     job = slot.job.load(std::memory_order_relaxed);
-                    Holding::take_core();  // without one, its first claim yields
                 }
                 checked(job != nullptr, "an open slot holds its job");
                 holding.slot = &slot;
                 holding.generation = platform::fork_generation();
                 joined_job = job;
+                inside_a_call = true;
                 joined = true;
                 ran = policy::Ran{0, 0, static_cast<double>(job->item_cost_16.load(std::memory_order_relaxed)) / 16.0};
                 step = WorkerStep::Claim;
@@ -1509,12 +1496,12 @@ inline void* worker_main(void* /*unused*/) {
                 step = WorkerStep::Claim;
                 break;
             case WorkerStep::Yield:
-                // not marked drained: woken to a free core, it joins this job again
+                // not marked drained: woken once its caller is alone, it joins this job again
                 holding.leave();
                 job = nullptr;
                 idle_until = platform::monotonic_ns() + (std::int64_t{IDLE_EXIT_MS} * 1'000'000);
                 at = 0;
-                spin_ns = 0;  // it has no core to spin on
+                spin_ns = 0;  // the cores are the callers'
                 step = WorkerStep::Park;
                 break;
             case WorkerStep::Leave: {
@@ -1562,41 +1549,53 @@ inline void* worker_main(void* /*unused*/) {
 // The steps of a call, each case of run_job's switch, and each a group of
 // actions of the model (check/verify/tla/Scheduler.tla: Caller<Step>...)
 enum class CallerStep : std::uint8_t {
-    Enter,    // counted busy; then shared at once if Coarse, or workers are spinning, and a core is free
+    Enter,    // counted; then shared at once if Coarse, or workers are spinning, and it is the only call
     Claim,    // the next range, sized by the policy (C1)
     Run,      // that range, timed
-    Decide,   // the stop's poll, then how many helpers the work wants (W1, W2) and has free cores for (O1)
+    Decide,   // the stop's poll, then how many helpers the work wants (W1, W2): none beside another call (O1)
     Publish,  // the job into a free slot, if it isn't yet
     Wake,     // that many helpers, fewer if some are spinning
     Close,    // no more claims: the slot closed, and every worker inside waited for
 };
 
-// A caller's thread counted in `pool.busy` for the whole of a call, unless it
-// is counted already (a call from inside a body, on a caller's thread or a
-// worker's): out again however the call ends
-class BusyCaller {
+// A caller's thread counted in `pool.calling` for the whole of a call, unless
+// the call is made from inside another (from a body, on a caller's thread or
+// a worker's): out again however the call ends
+class CountedCall {
 public:
-    BusyCaller() = default;
-    BusyCaller(const BusyCaller&) = delete;
-    BusyCaller& operator=(const BusyCaller&) = delete;
-    ~BusyCaller() { leave(); }
+    CountedCall() = default;
+    CountedCall(const CountedCall&) = delete;
+    CountedCall& operator=(const CountedCall&) = delete;
+    ~CountedCall() { leave(); }
 
     void enter() {
-        if (!this_thread_busy) {
-            this_thread_busy = entered_ = true;
-            pool.busy.fetch_add(1, std::memory_order_relaxed);
+        if (!inside_a_call) {
+            inside_a_call = entered_ = true;
+            pool.calling.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Another call is under way: calls come in company, until one returns
+    // that found none
+    void look() {
+        if (!only_call()) {
+            beside_ = true;
+            pool.crowded.store(true, std::memory_order_relaxed);
         }
     }
 
     void leave() {
         if (entered_) {
-            this_thread_busy = entered_ = false;
-            pool.busy.fetch_sub(1, std::memory_order_relaxed);
+            inside_a_call = entered_ = false;
+            if (pool.calling.fetch_sub(1, std::memory_order_relaxed) == 1 && !beside_) {
+                pool.crowded.store(false, std::memory_order_relaxed);
+            }
         }
     }
 
 private:
     bool entered_ = false;
+    bool beside_ = false;  // whether it ever found another call under way
 };
 
 // Every item of `job`, on this thread and any workers it wakes. Returns once
@@ -1608,11 +1607,12 @@ inline void run_job(RangeJob& job) {
         return;
     }
     SharedJob shared(job);
-    BusyCaller counted;
+    CountedCall counted;
     const std::uint32_t cap = job.count > 1 ? worker_cap() : 0;
     policy::Ran mine;  // what this thread has run of the job
     std::uint32_t helpers = 0;
     std::uint32_t want = 0;
+    bool alone = false;  // no helper, and none to be had: its claims are the serial loop's (C1)
     std::size_t begin = 0;
     std::size_t end = 0;
     CallerStep step = CallerStep::Enter;
@@ -1621,18 +1621,19 @@ inline void run_job(RangeJob& job) {
             case CallerStep::Enter: {
                 const TraceStep traced("CallerEnter");
                 counted.enter();
+                counted.look();
                 step = CallerStep::Claim;
-                const std::uint32_t free = least(cap, cores_free());
-                if (policy::share_at_once(job.item_cost, pool.spinning.load(std::memory_order_relaxed), free)) {
+                if (cap > 0 && policy::share_at_once(job.item_cost, pool.spinning.load(std::memory_order_relaxed),
+                                                     may_have_helpers())) {
                     // Coarse: all at once; else none (W1)
-                    want = policy::helpers_wanted(job.item_cost, mine, job.count, free);
+                    want = policy::helpers_wanted(job.item_cost, mine, job.count, cap);
                     step = CallerStep::Publish;
                     traced.took(std::uint64_t{want} + 1);
                 }
                 break;
             }
             case CallerStep::Claim:
-                step = claim_range(job, mine, "CallerClaim", &begin, &end) ? CallerStep::Run : CallerStep::Close;
+                step = claim_range(job, mine, "CallerClaim", &begin, &end, alone) ? CallerStep::Run : CallerStep::Close;
                 break;
             case CallerStep::Run:
                 mine = run_range(job, mine, begin, end);
@@ -1641,19 +1642,13 @@ inline void run_job(RangeJob& job) {
             case CallerStep::Decide: {
                 poll_stop(job);  // outside the step's trace lock: a poll may take the GIL
                 const TraceStep traced("CallerDecide");
-                // the helpers it has, fewer than it woke if any gave up their cores
+                // the helpers it has, fewer than it woke if any gave the job
+                // up, and no more beside another call (O1)
                 helpers = job.sharing.load(std::memory_order_relaxed) - 1;
-                const std::size_t left = items_left(job);
-                want = policy::helpers_wanted(job.item_cost, mine, left, cap);
-                if (want > helpers) {
-                    // more would pay, were this call alone: then no more than
-                    // the free cores (O1), each at what a wake costs beside
-                    // the threads inside other calls (W2)
-                    const std::uint32_t busy = pool.busy.load(std::memory_order_relaxed);
-                    want = policy::helpers_wanted(job.item_cost, mine, left,
-                                                  least(cap, helpers + policy::free_cores(cap + 1, busy)),
-                                                  policy::wake_cost_ns(busy, helpers + 1));
-                }
+                counted.look();
+                const bool may_wake = cap > 0 && may_have_helpers();
+                want = may_wake ? policy::helpers_wanted(job.item_cost, mine, items_left(job), cap) : 0;
+                alone = !may_wake && !shared.helped();
                 traced.took(want);
                 step = want > helpers ? CallerStep::Publish : CallerStep::Claim;
                 break;

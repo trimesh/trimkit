@@ -3,9 +3,9 @@
 (* Does src/parallel.hpp do what Scheduler.tla says? A traced build of the *)
 (* header (TRIMKIT_TRACE, run by check/verify/tla/trace.cpp on the real pool)    *)
 (* logs every step of the protocol: its thread, the model action it is,    *)
-(* what it took, and every slot word, `left`, and the wake, spinning, live *)
-(* and busy counts just after it, all under one lock, so the log is one    *)
-(* order the steps really took. TraceLog.tla is that log.                  *)
+(* what it took, and every slot word, `left`, the wake, spinning and live  *)
+(* counts and the calls under way just after it, all under one lock, so    *)
+(* the log is one order the steps really took. TraceLog.tla is that log.   *)
 (*                                                                         *)
 (* This spec walks the model along the log: each record must be the next  *)
 (* step the model allows its thread (the action for that thread's step),   *)
@@ -34,7 +34,7 @@ SameState(r) ==
     /\ wake' = r.wake
     /\ spinning' = r.spinning
     /\ live' = r.live
-    /\ busy' = r.busy
+    /\ calling' = r.calling
 
 \* what the step took, where the C++ logged it: whether a call shares at
 \* once and the helpers it then wants, the range a claim took, the helpers a
