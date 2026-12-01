@@ -1403,8 +1403,13 @@ def _bench_misses(cell: dict) -> list[str]:
     # against the serial loop call by call, each caller's pool call beside its
     # own serial loops just before and after: in the median round, no caller's
     # further over the slower of its two than the tail and what a caller's two
-    # were apart
-    if timed and cell["pool_over_serial"] > tail + cell["serial_apart"]:
+    # were apart. Only with fewer callers than cores: with one on every core, a
+    # caller arriving after another may find its core given to a worker a
+    # moment before, which the pool can't see (src/parallel.hpp, O1), so there
+    # a call is held to the hand-written pools, which share that, and its time
+    # against the serial loop is printed
+    crowded = cell["callers"] >= cell["threads"]
+    if timed and not crowded and cell["pool_over_serial"] > tail + cell["serial_apart"]:
         reasons.append(
             f"a pool call {cell['pool_over_serial']:.0f} us over its caller's serial loop in the median"
             f" round, where a caller's two serial loops were {cell['serial_apart']:.0f} us apart (pool"
@@ -1438,10 +1443,10 @@ def cmd_bench(args) -> None:
     POOL_CPU_AGAINST_HAND of the persistent pools' CPU plus POOL_CPU_SLACK_US.
     In every cell without the neighbour it must be within POOL_AGAINST_HAND of
     the best hand-written way plus POOL_SLACK_US, the costliest item and one
-    first claim; and, in its median round, no caller's call may be further
-    over that caller's own serial loops, run just before and after, than that
-    tail and what a caller's two serial loops were apart. Each cell is
-    measured once: nothing is measured again.
+    first claim; and, with fewer callers than cores, in its median round no
+    caller's call may be further over that caller's own serial loops, run just
+    before and after, than that tail and what a caller's two serial loops
+    were apart. Each cell is measured once: nothing is measured again.
     Prints each cell, then fails naming every cell that missed, and why.
     `--quick` measures only the cells of at most BENCH_QUICK_SERIAL_NS of
     serial work: the short calls, where scheduling costs show.
@@ -1723,7 +1728,10 @@ def cmd_genmc(args) -> None:
 # interleaving of each scenario: its constants over MODEL_BASE's, and the
 # fewest distinct states it must reach, so a scenario that stops exploring
 # fails. Then each mutation breaks one guard of the C++ in the model, and TLC
-# must find the property it names broken in its scenario
+# must find the property it names broken in its scenario. Cpus, the cores
+# threads run items on, is Cap + 1 as in the C++ unless a scenario gives it:
+# with a core for every caller and worker (Callers + Cap) the machine is never
+# full, and two callers' jobs have workers inside both at once
 MODEL_BASE = {
     "Callers": 1, "Calls": 2, "Cap": 1, "NSlots": 2, "Items": 2, "ThrowAt": 0, "NestAt": 0,
     "Interrupt": False, "SpawnFails": False, "IdleExit": False, "Fork": False, "AtExit": False,
@@ -1739,13 +1747,15 @@ MODEL_SCENARIOS = {
     "fork": ({"Calls": 1, "Cap": 2, "Fork": True}, 240_000),
     "the interpreter exits": ({"Calls": 1, "AtExit": True}, 3_400),
     "a nested call": ({"Calls": 1, "NestAt": 1}, 95_000),
-    # one call beside another: a wake asks for no one, and a worker gives its job up
-    "two callers, one slot": ({"Callers": 2, "Calls": 1, "NSlots": 1}, 450_000),
-    "two callers, two slots": ({"Callers": 2, "Calls": 1}, 2_500_000),
+    "two callers, one slot": ({"Callers": 2, "Calls": 1, "NSlots": 1, "Cpus": 3}, 450_000),
+    "two callers, two slots": ({"Callers": 2, "Calls": 1, "Cpus": 3}, 2_500_000),
+    # a caller on every core: workers find none free, and give theirs up
+    "two callers on two cores": ({"Callers": 2, "Calls": 1, "NSlots": 1}, 1_000_000),
     # features together: each alone passing says nothing of the pair
     "fork at the exit": ({"Calls": 1, "Fork": True, "AtExit": True}, 7_000),
     "fork in a nested call": ({"Calls": 1, "Fork": True, "NestAt": 1}, 350_000),
-    "fork with two callers": ({"Callers": 2, "Calls": 1, "NSlots": 1, "Fork": True}, 500_000),
+    "fork with two callers": ({"Callers": 2, "Calls": 1, "NSlots": 1, "Fork": True, "Cpus": 3}, 500_000),
+    "fork with two callers on two cores": ({"Callers": 2, "Calls": 1, "NSlots": 1, "Fork": True}, 1_100_000),
     "fork, a failure and ctrl-c": ({"Calls": 1, "Fork": True, "ThrowAt": 1, "Interrupt": True}, 3_000),
     "the exit in a nested call": ({"Calls": 1, "AtExit": True, "NestAt": 1}, 320_000),
 }
@@ -1757,7 +1767,7 @@ MODEL_MUTATIONS = {
     "park_ignores_wake": ("P1", {}),
     "wake_reads_spinning_first": ("P1", {}),
     "wait_checks_count_first": ("L1", {"Calls": 1}),
-    "wait_ignores_epoch": ("L1", {"Callers": 2, "Calls": 1, "NSlots": 1}),
+    "wait_ignores_epoch": ("L1", {"Callers": 2, "Calls": 1, "NSlots": 1, "Cpus": 3}),
     "exit_without_recheck": ("P2", {"IdleExit": True}),
     # an exit starting another thread for a wake other workers served
     "exit_starts_replacement": ("P3", {"IdleExit": True}),
@@ -1766,8 +1776,9 @@ MODEL_MUTATIONS = {
     "fork_keeps_slots": ("S1", {"Calls": 1, "Fork": True}),
     "fork_closes_wiped_slot": ("SlotWord", {"Calls": 1, "Fork": True}),
     "claims_ignore_exit": ("X", {"Calls": 1, "AtExit": True}),
-    # helpers asked for beside another call
-    "wake_ignores_calls": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
+    # a thread started or woken, or a worker taking a core, with every core busy
+    "wake_ignores_busy": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
+    "join_ignores_busy": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
     # a worker holding more than a first claim as its caller waits for it
     "worker_claims_grow": ("P5", {"Calls": 1}),
 }
@@ -1795,7 +1806,8 @@ def tlc_java(here: Path) -> list[str]:
 TRACE_ROUNDS = 9
 TRACE_CALLERS, TRACE_CALLS, TRACE_ITEMS = 2, 4, 32
 # the cores the traced driver runs on, whatever the stage has: three workers,
-# so more than one joins, leaves and is woken at once
+# so more than one joins, leaves and is woken at once, and the fewest its last
+# round can fill with callers while a worker is woken (check/verify/tla/trace.cpp)
 TRACE_CORES = 4
 
 
@@ -1918,9 +1930,9 @@ CODE_MUTANTS = {
             (
                 """    {
         const TraceStep step("CallerWake");
-        more = may_have_helpers() ? more : 0;
+        more = least(more, cores_free());
         step.took(more);
-        // as its caller counts them: a helper that gives the job up takes itself off (worker_main)
+        // as its caller counts them: a helper that gives up its core takes itself off (worker_main)
         job.sharing.fetch_add(more, std::memory_order_relaxed);
         pool.wake.fetch_add(1, std::memory_order_seq_cst);  // pairs with park_worker's, Holding's decrements
     }
@@ -1937,9 +1949,9 @@ CODE_MUTANTS = {
     }
     {
         const TraceStep step("CallerWake");
-        more = may_have_helpers() ? more : 0;
+        more = least(more, cores_free());
         step.took(more);
-        // as its caller counts them: a helper that gives the job up takes itself off (worker_main)
+        // as its caller counts them: a helper that gives up its core takes itself off (worker_main)
         job.sharing.fetch_add(more, std::memory_order_relaxed);
         pool.wake.fetch_add(1, std::memory_order_seq_cst);  // pairs with park_worker's, Holding's decrements
     }
@@ -2008,38 +2020,41 @@ CODE_MUTANTS = {
         ),
         fuzz_verdict="a call worth sharing woke no sleeping worker",
     ),
-    # the pool as it was: a call sizing its help by the cores, whoever else is
-    # calling, so four callers on four cores woke twelve
+    # the pool as it was: a call sizing its help by the cores, not the cores no
+    # thread is running items on, so four callers on four cores woke twelve
     "wake_ignores_callers": PlantedBug(
         ("fuzz",),
         (
-            ("const bool may_wake = cap > 0 && may_have_helpers();", "const bool may_wake = cap > 0;"),
-            ("more = may_have_helpers() ? more : 0;", "more = more + 0;"),
+            (
+                "want = policy::helpers_wanted(job.item_cost, mine, left, least(cap, helpers + free));",
+                "want = policy::helpers_wanted(job.item_cost, mine, left, cap);",
+            ),
         ),
-        fuzz_verdict="O1: a call beside another shared its job, woke or started a worker, or slept",
+        fuzz_verdict=(
+            "O1: a call shared its job, woke or started a worker, or slept, with a caller on every core"
+        ),
     ),
-    # a call that forgets the company it had: the next, alone as the first of
-    # a burst is, wakes helpers onto the cores the rest are about to call from
-    "company_forgotten": PlantedBug(
-        ("fuzz",),
-        (("pool.crowded.store(true, std::memory_order_relaxed);", ""),),
-        fuzz_verdict="O1: the call after company shared its job",
-    ),
-    # a call that returns still counted: the count is then no count of calls,
-    # which only the log of each step shows
-    "call_never_uncounted": PlantedBug(
+    # a worker taking a core as it joins though none is free: gone again by its
+    # first claim, so only the log of each step shows it
+    "join_ignores_busy": PlantedBug(
         ("trace",),
         (
             (
-                "if (pool.calling.fetch_sub(1, std::memory_order_relaxed) == 1 && !beside_) {",
-                "if (pool.calling.load(std::memory_order_relaxed) == 1 && !beside_) {",
+                "while (!this_thread_busy && policy::free_cores(pool.cap.load(std::memory_order_relaxed) + 1,"
+                " busy) > 0) {",
+                "while (!this_thread_busy) {",
             ),
         ),
     ),
-    # a worker claiming on beside a second call
+    # a worker keeping its core with more threads busy than there are cores
     "worker_never_yields": PlantedBug(
         ("fuzz",),
-        (("            if (only_call()) {\n", "            if (true) {\n"),),
+        (
+            (
+                "if (busy <= pool.cap.load(std::memory_order_relaxed) + 1) {",
+                "if (busy <= UINT32_MAX) {",
+            ),
+        ),
         fuzz_verdict=HANG,
     ),
     # a worker's claims growing as its caller's do: what a caller waits for at
@@ -2520,6 +2535,7 @@ def _tlc(spec: Path, name: str, constants: dict, mutation: str) -> tuple[int, st
     # found broken ("" when none was), and how often each step's action was
     # taken (from TLC's coverage of each arm of Step)
     values = {**MODEL_BASE, **constants, "Mutation": mutation}
+    values.setdefault("Cpus", values["Cap"] + 1)
     lines = [f"    {key} = {str(value).upper() if isinstance(value, bool) else value}"
              for key, value in values.items() if key != "Mutation"]  # fmt: skip
     # each in its own directory, as TLC writes files beside the spec when it
@@ -2621,7 +2637,9 @@ def _replay(spec: Path, log: Path, constants: dict) -> tuple[bool, int, int]:
         shutil.copy(spec / module, here)
     values = {**MODEL_BASE, "IdleExit": True, **{k: v for k, v in constants.items() if k != "records"}}
     values["Interrupt"] = bool(values["Interrupt"])
-    # a first claim of any size: the log's are in items of whatever each cost
+    # the cores as the C++ has them, and a first claim of any size: the log's
+    # are in items of whatever each cost
+    values["Cpus"] = values["Cap"] + 1
     values["FirstClaim"] = values["Items"]
     lines = [
         f"    {key} = {str(value).upper() if isinstance(value, bool) else value}"

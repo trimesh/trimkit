@@ -163,8 +163,8 @@ void call(const Plan& plan) {
     }
 }
 
-// with no call running, every slot is free and no call is counted: one that
-// returned or unwound left none open or counted
+// with no call running, every slot is free and no thread is counted busy: a
+// call that returned or unwound left none open or counted
 void check_slots_free() {
     for (const trimkit::parallel::JobSlot& slot : trimkit::parallel::pool.slots) {
         const std::uint64_t word = slot.word.load();
@@ -172,7 +172,7 @@ void check_slots_free() {
             __builtin_trap();
         }
     }
-    if (trimkit::parallel::pool.calling.load() != 0) {
+    if (trimkit::parallel::pool.busy.load() != 0) {
         __builtin_trap();
     }
 }
@@ -414,11 +414,11 @@ void check_fork_wipes_slots() {
 }
 
 // B6: a body forks on a worker: the child's one thread is that worker, inside
-// a job whose caller is gone. The child counts it live, and no call under
-// way, frees every slot, stops that job, and runs a call in full; it exits 0
-// only if all of that held
+// a job whose caller is gone. The child counts it live, and busy alone, frees
+// every slot, stops that job, and runs a call in full; it exits 0 only if all
+// of that held
 int check_child_of_a_worker(trimkit::parallel::RangeJob* left) {
-    if (trimkit::parallel::pool.live.load() != 1 || trimkit::parallel::pool.calling.load() != 0) {
+    if (trimkit::parallel::pool.live.load() != 1 || trimkit::parallel::pool.busy.load() != 1) {
         return 1;
     }
     for (const trimkit::parallel::JobSlot& slot : trimkit::parallel::pool.slots) {
@@ -616,21 +616,24 @@ void check_policy() {
         for (const std::size_t left : {0UL, 1UL, 2UL, 3UL, 1'000UL, 1'000'000UL}) {
             const auto room = static_cast<std::uint32_t>(std::min<std::size_t>(cap, left > 0 ? left - 1 : 0));
             expect(policy::helpers_wanted(ItemCost::Coarse, Ran{}, left, cap) == room, "Coarse wants all it can use");
-            for (const std::size_t items : {1UL, 3UL, 100UL, 1'000'000UL}) {
-                std::uint32_t before = 0;
-                for (int k = 0; k <= 300; k++) {
-                    for (const double nudge : {-1.0, 0.0, 1.0}) {
-                        const double ns = (k * WAKE_COST_NS) + nudge;
-                        const std::uint32_t want =
-                            policy::helpers_wanted(ItemCost::Measured, Ran{ns, items, 0}, left, cap);
-                        expect(ns >= WAKE_COST_NS || want == 0, "W1: helpers wanted before the caller ran items for C");
-                        const double work_left = ns / static_cast<double>(items) * static_cast<double>(left);
-                        expect(want <= room, "W2: more helpers than the cap or the items left");
-                        expect(static_cast<double>(want) * 2 * WAKE_COST_NS <= std::max(0.0, work_left),
-                               "W2: helpers cost more than the work they share");
-                        if (nudge == 0.0) {
-                            expect(want >= before, "more time run wants fewer helpers");
-                            before = want;
+            {
+                const double wake_ns = WAKE_COST_NS;
+                for (const std::size_t items : {1UL, 3UL, 100UL, 1'000'000UL}) {
+                    std::uint32_t before = 0;
+                    for (int k = 0; k <= 300; k++) {
+                        for (const double nudge : {-1.0, 0.0, 1.0}) {
+                            const double ns = (k * wake_ns) + nudge;
+                            const std::uint32_t want =
+                                policy::helpers_wanted(ItemCost::Measured, Ran{ns, items, 0}, left, cap);
+                            expect(ns >= wake_ns || want == 0, "W1: helpers wanted before the caller ran items for C");
+                            const double work_left = ns / static_cast<double>(items) * static_cast<double>(left);
+                            expect(want <= room, "W2: more helpers than the cap or the items left");
+                            expect(static_cast<double>(want) * 2 * wake_ns <= std::max(0.0, work_left),
+                                   "W2: helpers cost more than the work they share");
+                            if (nudge == 0.0) {
+                                expect(want >= before, "more time run wants fewer helpers");
+                                before = want;
+                            }
                         }
                     }
                 }
@@ -664,9 +667,9 @@ void check_policy() {
                "W2: not one helper per 2C of the work left");
     }
     expect(policy::spin_ns() <= WAKE_COST_NS, "W3: idle workers spin longer than C");
-    expect(!policy::share_at_once(ItemCost::Measured, 0, true) && policy::share_at_once(ItemCost::Measured, 1, true) &&
-               policy::share_at_once(ItemCost::Coarse, 0, true) && !policy::share_at_once(ItemCost::Coarse, 3, false),
-           "a call shares at once only Coarse or with workers spinning, and only the one call there is");
+    expect(!policy::share_at_once(ItemCost::Measured, 0, 7) && policy::share_at_once(ItemCost::Measured, 1, 7) &&
+               policy::share_at_once(ItemCost::Coarse, 0, 7) && !policy::share_at_once(ItemCost::Coarse, 3, 0),
+           "a call shares at once only Coarse or with workers spinning, and with a cap");
     for (const double item_ns : {0.0, 1e-3, 1.0, 50.0, 1e4, 1e9, nan, inf}) {
         for (const double ns : {0.0, 1e3, 1e5, 1e9}) {
             for (const std::size_t left : {0UL, 1UL, 7UL, 1'000UL, 1'000'000UL}) {
@@ -687,19 +690,6 @@ void check_policy() {
                                        std::max(static_cast<double>(min_range), policy::MAX_CLAIM_NS / item_ns + 1),
                                    "C1: a claim aimed past MAX_CLAIM_NS");
                         }
-                        // with no one to share with: as long as it has run, and
-                        // no longer than it goes without a poll, of all that is left
-                        const std::size_t alone =
-                            policy::claim_items(Ran{ns, 1, item_ns}, left, sharing, min_range, true);
-                        expect(alone >= take, "C1: a caller with no one to share with claimed less");
-                        expect(alone <= std::max<std::size_t>({min_range, left, 1}),
-                               "C1: a claim of more than is left");
-                        if (item_ns > 0 && item_ns < inf) {
-                            const double aim = std::min(policy::ALONE_CLAIM_NS, std::max(policy::MIN_CLAIM_NS, ns));
-                            expect(static_cast<double>(alone) <=
-                                       std::max(static_cast<double>(min_range), aim / item_ns + 1),
-                                   "C1: alone, a claim longer than the caller has run, or than ALONE_CLAIM_NS");
-                        }
                         // a first claim, as every claim of a worker is: however
                         // much is left and whoever shares it, MIN_CLAIM_NS of items
                         const std::size_t first = policy::claim_items(Ran{0, 0, item_ns}, left, sharing, min_range);
@@ -707,6 +697,18 @@ void check_policy() {
                                    std::max({static_cast<double>(min_range), 1.0,
                                              item_ns > 0 ? policy::MIN_CLAIM_NS / item_ns : 0.0}),
                                "C1: a first claim of more than MIN_CLAIM_NS of items");
+                        // a caller alone: never more than is left (or min_range),
+                        // nor aimed past ALONE_CLAIM_NS, and never less than it
+                        // would claim with company
+                        const std::size_t alone =
+                            policy::claim_items(Ran{ns, 1, item_ns}, left, sharing, min_range, true);
+                        expect(alone >= take, "C1: a caller alone claimed less than with company");
+                        expect(alone <= std::max(left, min_range), "C1: a caller alone claimed more than was left");
+                        if (item_ns > 0 && item_ns < inf) {
+                            expect(static_cast<double>(alone) <=
+                                       std::max(static_cast<double>(min_range), policy::ALONE_CLAIM_NS / item_ns + 1),
+                                   "C1: a caller alone aimed past ALONE_CLAIM_NS");
+                        }
                     }
                 }
             }
@@ -785,22 +787,19 @@ void check_small_calls_wake_no_one() {
            "more workers live than the cap allows");
 }
 
-// A call alone, start to end: the calls after it don't follow company (O1)
-void call_alone() { run_coarse_call(1); }
-
-// O1 on real calls: a call beside another shares nothing, wakes and starts
-// no one, and sleeps for no one, read from the pool's counters. As many
-// threads call at once as there are cores, and two on one core. Each holds
-// its first item until all of them are inside their calls (pool.calling), and
-// its last until all have handed out every item: so from each call's first
-// decision to its last, it is beside another. Every call is long enough to
-// want every helper (W2). The workers are held asleep first: one spinning
-// would be shared with for no wake (W1) by the first call in
-void check_calls_beside_another_run_alone() {
+// O1 on real calls: with a caller on every core, a call shares nothing, wakes
+// and starts no one, and sleeps for no one, read from the pool's counters. As
+// many threads call at once as there are cores. Each holds its first item
+// until all of them are inside their calls (pool.busy), and its last until all
+// have handed out every item: so from each call's first decision to its last,
+// a caller is on every core. Every call is long enough to want every helper
+// (W2). The workers are held asleep first: one spinning would be shared with
+// for no wake (W1) by a call that came before the last
+void check_callers_on_every_core_run_alone() {
     namespace parallel = trimkit::parallel;
-    const std::uint32_t callers = std::max(2U, parallel::worker_cap() + 1);
+    const std::uint32_t callers = parallel::worker_cap() + 1;
     parallel::hold_idle_workers(true);
-    if (parallel::worker_cap() > 0) {
+    if (callers > 1) {
         run_coarse_call(std::size_t{4} * callers);  // so every worker sleeps again held, with no timeout
         wait_for_every_worker_parked();
     }
@@ -814,7 +813,7 @@ void check_calls_beside_another_run_alone() {
     const auto call = [&] {
         auto hold = [&](std::size_t i) {
             if (i == 0) {
-                wait_for([&] { return parallel::pool.calling.load() >= callers; });
+                wait_for([&] { return parallel::pool.busy.load() >= callers; });
             }
             if (i == COUNT - 1) {
                 handed_out.fetch_add(1);
@@ -825,7 +824,7 @@ void check_calls_beside_another_run_alone() {
         parallel::RangeJob job;
         spun.fill(job);
         parallel::run_job(job);
-        expect(spun.ran() == spun.count && job.failure == nullptr, "a call beside another failed");
+        expect(spun.ran() == spun.count && job.failure == nullptr, "a call beside a caller on every core failed");
     };
     std::vector<std::thread> others;
     for (std::uint32_t c = 1; c < callers; c++) {
@@ -835,81 +834,84 @@ void check_calls_beside_another_run_alone() {
     for (std::thread& other : others) {
         other.join();
     }
-    expect(did() == before, "O1: a call beside another shared its job, woke or started a worker, or slept");
-    // and the call after them, though alone: calls come in company until one finds none
-    {
-        Spun<void (*)(std::size_t)> spun(COUNT, 2 * static_cast<std::uint32_t>(parallel::policy::WAKE_COST_NS),
-                                         [](std::size_t) {});
-        parallel::RangeJob job;
-        spun.fill(job);
-        parallel::run_job(job);
-        expect(spun.ran() == spun.count && did() == before, "O1: the call after company shared its job");
-    }
+    expect(did() == before,
+           "O1: a call shared its job, woke or started a worker, or slept, with a caller on every core");
     parallel::hold_idle_workers(false);
 }
 
-// O1, for workers inside a job as a second call begins: each gives the job up
-// at its next claim, and sleeps. One call shares a job with no end in sight
-// with every worker, each holding its item; then a second caller enters, and
-// holds its first item; then the workers' items end. Every worker must then
-// be asleep in the kernel. A worker that never yields claims on, and this
+// O1, for workers inside a job as the cores fill: each gives its core up at
+// its next claim, and sleeps. One call shares a job with no end in sight with
+// every worker, each holding its item; then a caller enters for every core,
+// each holding its first item, so more threads are busy than there are cores;
+// then the workers' items end. Every worker must then be asleep in the kernel,
+// none of them counted busy. A worker that never yields claims on, and this
 // waits for ever: that hang is the verdict
-void check_workers_yield_to_a_second_call() {
-    if (!allows_workers(1, "a worker yielding to a second call")) {
+void check_workers_yield_their_cores() {
+    if (!allows_workers(1, "a worker yielding its core")) {
         return;
     }
     namespace parallel = trimkit::parallel;
-    struct SecondCall {
+    const std::uint32_t callers = parallel::worker_cap() + 1;
+    struct CoresFilling {
         std::atomic<std::uint32_t> worker_items{0};  // items workers have begun
-        std::atomic<bool> began{false};              // the second caller is inside its call
-        std::atomic<bool> released{false};           // the check is over
-    } second;
+        std::atomic<std::uint32_t> callers_inside{0};
+        std::atomic<bool> full{false};      // a caller is inside for every core
+        std::atomic<bool> released{false};  // the check is over
+    } filling;
     parallel::hold_idle_workers(true);
-    std::thread sharing([&second] {
+    std::thread sharing([&filling] {
         parallel::RangeJob job;
         // more items than every worker could claim before this is over
         job.count = static_cast<std::size_t>(std::min<std::uint64_t>(SIZE_MAX, parallel::MAX_ITEMS));
         job.item_cost = parallel::ItemCost::Coarse;
-        job.body = &second;
+        job.body = &filling;
         job.run = [](const void* body, std::size_t begin, std::size_t end) {
             auto& state =
-                *static_cast<SecondCall*>(const_cast<void*>(body));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+                *static_cast<CoresFilling*>(const_cast<void*>(body));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
             if (parallel::thread_index() == 0) {
                 wait_for([&] { return state.released.load(); });
                 return;
             }
             state.worker_items.fetch_add(1);
-            wait_for([&] { return state.began.load(); });
-            // each item costs its time, so a claim is a few of them
+            wait_for([&] { return state.full.load(); });
+            // each item costs its time, so a claim is a few of them: free, a
+            // worker's claims would double until they had taken the job whole
             for (std::size_t i = begin; i < end; i++) {
                 spin(1'000);
             }
         };
         // the caller's first range ends once the check is over, and its poll stops the job
-        job.stop_by.poll = [](void* context) { return static_cast<SecondCall*>(context)->released.load(); };
-        job.stop_by.context = &second;
+        job.stop_by.poll = [](void* context) { return static_cast<CoresFilling*>(context)->released.load(); };
+        job.stop_by.context = &filling;
         parallel::run_job(job);
     });
-    wait_for([&] { return second.worker_items.load() > 0; });
-    std::thread entering([&second] {
-        auto hold = [&second](std::size_t i) {
-            if (i == 0) {
-                second.began.store(true);
-                wait_for([&] { return second.released.load(); });
-            }
-        };
-        Spun<decltype(hold)> spun(2, 0, hold);
-        parallel::RangeJob job;
-        spun.fill(job);
-        parallel::run_job(job);
-    });
-    wait_for([&] { return second.began.load(); });
+    wait_for([&] { return filling.worker_items.load() > 0; });
+    std::vector<std::thread> entering;
+    for (std::uint32_t c = 0; c < callers; c++) {
+        entering.emplace_back([&filling] {
+            auto hold = [&filling](std::size_t i) {
+                if (i == 0) {
+                    filling.callers_inside.fetch_add(1);
+                    wait_for([&] { return filling.released.load(); });
+                }
+            };
+            Spun<decltype(hold)> spun(2, 0, hold);
+            parallel::RangeJob job;
+            spun.fill(job);
+            parallel::run_job(job);
+        });
+    }
+    wait_for([&] { return filling.callers_inside.load() == callers; });
+    expect(parallel::pool.busy.load() > callers + 1, "no worker was inside the job as the cores filled");
+    filling.full.store(true);
     wait_for_every_worker_parked();
-    second.released.store(true);
+    expect(parallel::pool.busy.load() == callers + 1, "O1: a worker asleep is still counted busy");
+    filling.released.store(true);
     sharing.join();
-    entering.join();
+    for (std::thread& caller : entering) {
+        caller.join();
+    }
     parallel::hold_idle_workers(false);
-    call_alone();
 }
 
 // C1 on real calls: a worker's claim never grows. Each item costs twice
@@ -1021,8 +1023,8 @@ extern "C" int LLVMFuzzerInitialize(int* /*argc*/, char*** /*argv*/) {
     check_sleepers_are_woken();
     check_idle_workers_start_nothing();
     check_small_calls_wake_no_one();
-    check_calls_beside_another_run_alone();
-    check_workers_yield_to_a_second_call();
+    check_callers_on_every_core_run_alone();
+    check_workers_yield_their_cores();
     check_worker_claims_stay_first();
     check_huge_min_range();
     check_too_many_items();
