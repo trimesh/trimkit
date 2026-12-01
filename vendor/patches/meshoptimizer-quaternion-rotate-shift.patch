@@ -1,0 +1,56 @@
+kind: fix
+
+upstream: not yet reported to meshoptimizer (v1.3 and master 2111560a8 both have it).
+
+decodeFilterQuatSimd, on SSE and on NEON, rotates each decoded quaternion by
+`data[...] << 4`, where data is the encoded int16 w: its scale, with in its low
+2 bits which component was dropped. A malformed buffer gives a negative w, and
+shifting a negative value left is undefined in C++17. A 64-bit rotation reads
+only the amount's low 6 bits, which are the low 2 bits of w shifted by 4 for
+any w, so `(w & 3) << 4` gives the same rotation for every input, malformed or
+not, and is never undefined.
+
+Found 2026-12-01 by fuzz/meshoptimizer_codec.cpp (UBSan: left shift of
+negative value -10795 at vertexfilter.cpp:418), once the sanitized builds no
+longer left vendored code out of the shift checks.
+Covered by: tests/test_meshoptimizer.py::test_a_malformed_quaternion_w_decodes_as_its_low_bits,
+which the asan stage runs under UBSan, and fuzz/meshoptimizer_codec.cpp.
+
+--- a/src/vertexfilter.cpp
++++ b/src/vertexfilter.cpp
+@@ -415,10 +415,13 @@
+ 		// rotate and store
+ 		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
+ 
+-		out[0] = rotateleft64(res[0], data[(i + 0) * 4 + 3] << 4);
+-		out[1] = rotateleft64(res[1], data[(i + 1) * 4 + 3] << 4);
+-		out[2] = rotateleft64(res[2], data[(i + 2) * 4 + 3] << 4);
+-		out[3] = rotateleft64(res[3], data[(i + 3) * 4 + 3] << 4);
++		//// TRIMKIT PATCH: fix.quaternion-rotate-shift
++		// the low 2 bits, all a rotation of 16 x them reads: a malformed w was a negative shifted left
++		out[0] = rotateleft64(res[0], (data[(i + 0) * 4 + 3] & 3) << 4);
++		out[1] = rotateleft64(res[1], (data[(i + 1) * 4 + 3] & 3) << 4);
++		out[2] = rotateleft64(res[2], (data[(i + 2) * 4 + 3] & 3) << 4);
++		out[3] = rotateleft64(res[3], (data[(i + 3) * 4 + 3] & 3) << 4);
++		//// TRIMKIT END PATCH
+ 	}
+ }
+ 
+@@ -742,10 +745,13 @@
+ 		// rotate and store
+ 		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
+ 
+-		out[0] = rotateleft64(res[0], data[(i + 0) * 4 + 3] << 4);
+-		out[1] = rotateleft64(res[1], data[(i + 1) * 4 + 3] << 4);
+-		out[2] = rotateleft64(res[2], data[(i + 2) * 4 + 3] << 4);
+-		out[3] = rotateleft64(res[3], data[(i + 3) * 4 + 3] << 4);
++		//// TRIMKIT PATCH: fix.quaternion-rotate-shift
++		// the low 2 bits, all a rotation of 16 x them reads: a malformed w was a negative shifted left
++		out[0] = rotateleft64(res[0], (data[(i + 0) * 4 + 3] & 3) << 4);
++		out[1] = rotateleft64(res[1], (data[(i + 1) * 4 + 3] & 3) << 4);
++		out[2] = rotateleft64(res[2], (data[(i + 2) * 4 + 3] & 3) << 4);
++		out[3] = rotateleft64(res[3], (data[(i + 3) * 4 + 3] & 3) << 4);
++		//// TRIMKIT END PATCH
+ 	}
+ }
+ 

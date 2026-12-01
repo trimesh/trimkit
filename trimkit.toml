@@ -251,7 +251,7 @@ include = ["vendor/vulkan_headers/include"]
 repo = "zeux/meshoptimizer"
 ref = "master"
 commit = "2111560a8f647c51d0707b5e677019753e6ea080"
-tree_sha256 = "26c25af151efb11e2be7186fdd541bb1d53b84e008fc640fa1ff021bec4893cd"
+tree_sha256 = "dccd0e9a19dee0ec4441c34109c84267395bffc689fbd4d537378bf91c587793"
 spdx = "MIT"
 # the simplifier, and the vertex and index codecs and filters of glTF's
 # EXT_meshopt_compression: they need nothing else from the library
@@ -266,6 +266,7 @@ include = ["vendor/meshoptimizer/src"]
 
 [upstream.meshoptimizer.patches]
 "meshoptimizer-index-delta-magnitude.patch" = "c82c2e83c33793965ccb4014ef41f1012bbd07f2303ead1c0c04fbfdcd664098"
+"meshoptimizer-quaternion-rotate-shift.patch" = "1731cb043a52f35301b3a703385cdff685e2a329668c0797312d78ca2d7f2ee4"
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,
 # tables, traps and the call stack's depth. The guest's C

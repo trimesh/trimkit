@@ -415,10 +415,13 @@ static void decodeFilterQuatSimd(short* data, size_t count)
 		// rotate and store
 		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
 
-		out[0] = rotateleft64(res[0], data[(i + 0) * 4 + 3] << 4);
-		out[1] = rotateleft64(res[1], data[(i + 1) * 4 + 3] << 4);
-		out[2] = rotateleft64(res[2], data[(i + 2) * 4 + 3] << 4);
-		out[3] = rotateleft64(res[3], data[(i + 3) * 4 + 3] << 4);
+		//// TRIMKIT PATCH: fix.quaternion-rotate-shift
+		// the low 2 bits, all a rotation of 16 x them reads: a malformed w was a negative shifted left
+		out[0] = rotateleft64(res[0], (data[(i + 0) * 4 + 3] & 3) << 4);
+		out[1] = rotateleft64(res[1], (data[(i + 1) * 4 + 3] & 3) << 4);
+		out[2] = rotateleft64(res[2], (data[(i + 2) * 4 + 3] & 3) << 4);
+		out[3] = rotateleft64(res[3], (data[(i + 3) * 4 + 3] & 3) << 4);
+		//// TRIMKIT END PATCH
 	}
 }
 
@@ -742,10 +745,13 @@ static void decodeFilterQuatSimd(short* data, size_t count)
 		// rotate and store
 		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
 
-		out[0] = rotateleft64(res[0], data[(i + 0) * 4 + 3] << 4);
-		out[1] = rotateleft64(res[1], data[(i + 1) * 4 + 3] << 4);
-		out[2] = rotateleft64(res[2], data[(i + 2) * 4 + 3] << 4);
-		out[3] = rotateleft64(res[3], data[(i + 3) * 4 + 3] << 4);
+		//// TRIMKIT PATCH: fix.quaternion-rotate-shift
+		// the low 2 bits, all a rotation of 16 x them reads: a malformed w was a negative shifted left
+		out[0] = rotateleft64(res[0], (data[(i + 0) * 4 + 3] & 3) << 4);
+		out[1] = rotateleft64(res[1], (data[(i + 1) * 4 + 3] & 3) << 4);
+		out[2] = rotateleft64(res[2], (data[(i + 2) * 4 + 3] & 3) << 4);
+		out[3] = rotateleft64(res[3], (data[(i + 3) * 4 + 3] & 3) << 4);
+		//// TRIMKIT END PATCH
 	}
 }
 
