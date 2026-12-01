@@ -2995,9 +2995,13 @@ CORES = 2
 # And `fuzz`, which measures no time either, and whose pool harness shows an
 # idle respawn (CODE_MUTANTS) only with more than one worker to go idle: at
 # least PLANTED_TEST_CORES, as the suite's planted bugs need, so a 4-core
-# runner checks everything a 32-core machine does
+# runner checks everything a 32-core machine does. And `tsan`, whose
+# test_sequences_of_calls runs four instrumented interpreters at once, each
+# with up to four threads calling: on two cores each ran a quarter as fast or
+# worse, and a slow runner's took longer than their hang budget (gate
+# 46520836742), where on four each has a core
 VERIFY_CORES = min(os.cpu_count() or CORES, max(PLANTED_TEST_CORES, (os.cpu_count() or CORES) // 2))
-HALF_MACHINE = VERIFIES | {"fuzz"}
+HALF_MACHINE = VERIFIES | {"fuzz", "tsan"}
 
 
 def core_count(text: str) -> int:

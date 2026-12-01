@@ -57,15 +57,19 @@ def process_tree(pid: int) -> list[int]:
     return tree
 
 
-def process_snapshot(pid: int) -> str:
+def process_snapshot(pid: int, samples: int = 3) -> str:
     """
     Where every thread of `pid` and of every process it started is, as Linux
-    shows it in /proc, with no ptrace and no signal: for each process its
-    command line, for each thread its state, the kernel function it waits in,
-    its system call, and the instruction it would return to, named by
-    llvm-symbolizer where the image has it. A thread stuck where a signal is
-    never delivered (inside a sanitizer's runtime, where faulthandler can't
-    run) still says where it is. "" off Linux.
+    shows it in /proc, with no ptrace and no signal a process could defer:
+    for each process its command line, and for each thread its state, the
+    kernel function it waits in, its system call, and the instructions it was
+    at, by library and offset and named by llvm-symbolizer where the image has
+    it. A running thread shows its instruction only while stopped, so the tree
+    is stopped (SIGSTOP, which the kernel acts on itself), read and continued,
+    `samples` times a tenth of a second apart: a thread spinning shows the
+    loop it spins in. A thread stuck where a signal is never delivered (inside
+    a sanitizer's runtime, where faulthandler can't run) still says where it
+    is. "" off Linux.
     """
     proc = Path("/proc")
 
@@ -75,41 +79,79 @@ def process_snapshot(pid: int) -> str:
         except OSError:
             return "?"
 
+    def tasks(process: int) -> list[Path]:
+        directory = proc / str(process) / "task"
+        try:
+            return sorted(directory.iterdir(), key=lambda t: int(t.name))
+        except OSError:
+            return []
+
+    def state(task: Path) -> str:
+        fields = read(task / "stat").rpartition(")")[2].split()
+        return fields[0] if fields else "?"
+
     tree = process_tree(pid)
+    # first as they are: who runs and who waits, and in what
+    seen = {
+        (process, task.name): (read(task / "comm"), state(task), read(task / "wchan") or "nothing")
+        for process in tree
+        for task in tasks(process)
+    }
+    # then where each is, stopped: the instruction ends /proc's syscall line
+    # (`-1 sp pc` outside a system call)
+    at: dict[tuple[int, str], list[int]] = {key: [] for key in seen}
+    calls: dict[tuple[int, str], str] = {}
+    for sample in range(samples):
+        for process in tree:
+            with contextlib.suppress(OSError):
+                os.kill(process, signal.SIGSTOP)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and any(
+            state(task) not in ("T", "t", "Z", "X", "?") for process in tree for task in tasks(process)
+        ):
+            time.sleep(0.01)
+        for process in tree:
+            for task in tasks(process):
+                syscall = read(task / "syscall").split()
+                if len(syscall) > 2:
+                    at.setdefault((process, task.name), []).append(int(syscall[-1], 16))
+                    calls.setdefault((process, task.name), " ".join(syscall[:3]))
+        for process in tree:
+            with contextlib.suppress(OSError):
+                os.kill(process, signal.SIGCONT)
+        if sample + 1 < samples:
+            time.sleep(0.1)
     symbolizer = shutil.which("llvm-symbolizer")
-    lines = []
-    for process in tree:
-        directory = proc / str(process)
-        lines.append(f"process {process}: {read(directory / 'cmdline').replace(chr(0), ' ')[:200]}")
-        maps = []
-        for line in read(directory / "maps").splitlines():
+
+    def named(process: int, pc: int) -> str:
+        for line in read(proc / str(process) / "maps").splitlines():
             fields = line.split()
             if len(fields) == 6 and "x" in fields[1]:
                 low, high = (int(n, 16) for n in fields[0].split("-"))
-                maps.append((low, high, int(fields[2], 16), fields[5]))
-        tasks = directory / "task"
-        for task in sorted(tasks.iterdir(), key=lambda t: int(t.name)) if tasks.is_dir() else []:
-            state = read(task / "stat").rpartition(")")[2].split()[:1]
-            syscall = read(task / "syscall").split()
-            where = ""
-            if len(syscall) > 2:
-                pc = int(syscall[-1], 16)
-                for low, high, offset, file in maps:
-                    if low <= pc < high:
-                        address = pc - low + offset
-                        where = f" at {file}+{address:#x}"
-                        if symbolizer is not None:
-                            named = subprocess.run(
-                                [symbolizer, f"--obj={file}", f"{address:#x}"],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            ).stdout.split("\n")[0]
-                            where += f" ({named})" if named and named != "??" else ""
-            lines.append(
-                f"  thread {task.name} {read(task / 'comm')}: {' '.join(state)}, "
-                f"in {read(task / 'wchan') or 'nothing'}, syscall {' '.join(syscall[:3])}{where}"
-            )
+                if low <= pc < high:
+                    address = pc - low + int(fields[2], 16)
+                    name = ""
+                    if symbolizer is not None:
+                        name = subprocess.run(
+                            [symbolizer, f"--obj={fields[5]}", f"{address:#x}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        ).stdout.split("\n")[0]
+                    place = f"{Path(fields[5]).name}+{address:#x}"
+                    return place + (f" {name}" if name and name != "??" else "")
+        return f"{pc:#x}"
+
+    lines = []
+    for process in tree:
+        lines.append(f"process {process}: {read(proc / str(process) / 'cmdline').replace(chr(0), ' ')[:200]}")
+        for key, (comm, first, wchan) in seen.items():
+            if key[0] == process:
+                places = list(dict.fromkeys(named(process, pc) for pc in at.get(key, [])))
+                lines.append(
+                    f"  thread {key[1]} {comm}: {first}, in {wchan}, syscall {calls.get(key, '?')}, at "
+                    + (" | ".join(places) or "?")
+                )
     return "\n".join(lines)
 
 

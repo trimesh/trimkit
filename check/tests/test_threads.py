@@ -395,6 +395,11 @@ def test_idle_exit_starts_no_thread():
     assert done.returncode == 0, done.stderr[-2000:]
 
 
+# how long one test_sequences_of_calls child may spend calling, its sleeps
+# aside, before it counts as hung (run_python's timeout)
+SEQUENCE_WORK_SECONDS = 300
+
+
 @pytest.mark.timing
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads in /proc; forks inside a call (POSIX)")
 def test_sequences_of_calls():
@@ -417,6 +422,14 @@ def test_sequences_of_calls():
         # fastest measured, and finished in the moment between "exiting" and
         # the exit's stop, would answer after it with nothing at fault
         fraction = (slot % 8 + 1) / 10 if kind != "exit" else (slot % 5 + 1) / 10
+        # a hang is a child still running after what it sleeps by design (a
+        # quiet between steps, 8 of them, the drain, at most twice the idle
+        # period, and the Ctrl-C case's 10 s) and SEQUENCE_WORK_SECONDS of
+        # calls: one budget for both once left the slots with the longest
+        # gaps 190 s of work, which a slow runner's TSan stage overran
+        # (gate 46520836742, where every thread was running or asleep on
+        # schedule, process_snapshot showed, none stuck)
+        planned = 8 * gap * idle + 2 * idle + 10
         done = run_python(
             "-W",
             "ignore",
@@ -430,7 +443,7 @@ def test_sequences_of_calls():
             kind,
             str(fraction),
             text=True,
-            timeout=300,
+            timeout=planned + SEQUENCE_WORK_SECONDS,
         )
         return done
 
