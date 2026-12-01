@@ -199,7 +199,7 @@ include = ["vendor/dragonbox/include/dragonbox"]
 repo = "google/draco"
 ref = "main"
 commit = "80bd29bb2c2badfada765dfd4c6de571e5fe8273"
-tree_sha256 = "6000da2a68314b2dcade7030637b923deeefd8e993e17bce4183f1baf60e687b"
+tree_sha256 = "fb49526763b437e7ee1b8ed94636f55774f80b91080a7ee014979b8c3540d8aa"
 spdx = "Apache-2.0"
 # its LICENSE is the bare Apache text: this is the notice its sources carry
 copyright = "Copyright 2016 The Draco Authors"
@@ -209,7 +209,7 @@ include = ["vendor/draco/src", "src/config"]
 
 [upstream.draco.patches]
 "draco-one-probability-sort.patch" = "a59ac1018b6121a3b0c34f732bd94ec4f077a91c8e4d9569661f4164021e80da"
-"draco-symbol-encoding.patch" = "9825f88543c8867b88cb5197a8ca49c3cd41cd3e5d783ceefecb5c30c4cd1ea5"
+"draco-symbol-encoding.patch" = "f7ae87dfe7dbfd669125a592cb2c5d111395853794797ecb62322b0477708614"
 
 [upstream.tinybvh]
 repo = "jbikker/tinybvh"
