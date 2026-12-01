@@ -48,7 +48,9 @@
 (* A step outside a SlotWord transition's precondition (which the C++'s    *)
 (* checked() asserts) is outside its table's domain, and stops TLC too.    *)
 (* And over every behaviour, each thread taking its steps fairly:          *)
-(*   L1  every call returns                                                *)
+(*   L1  every call returns; and, with Stall, a caller that claims nothing *)
+(*       after its wake until a helper is inside still returns: the wake   *)
+(*       alone brings a helper in, with no help from the caller            *)
 (* How many workers a call wants, and when, is speed, not safety: that is  *)
 (* measured (`uv run scripts bench`, the fuzzer's counters), and a free    *)
 (* choice here. That it sets none running without a free core is P4, and   *)
@@ -71,6 +73,8 @@ CONSTANTS
     IdleExit,    \* idle workers may exit
     Fork,        \* the process may fork, twice, from any thread in a body or a caller's poll
     AtExit,      \* the interpreter may exit, once
+    Stall,       \* a caller that asked for helpers claims nothing more until one has joined (L1 then says
+                 \* its wake alone brought one in)
     Mutation     \* one guard of the C++ broken, or "none"
 
 Workers == Callers + 1 .. Callers + Cap + 1  \* one more than the cap: a leaving worker holds its own
@@ -119,7 +123,8 @@ WorkerFrame ==
 NewJob(count, nest, throw) ==
     [count |-> count, next |-> 1, stopped |-> FALSE, done |-> {}, twice |-> FALSE, returned |-> FALSE,
      failed |-> FALSE, interrupted |-> FALSE, forked |-> FALSE, touched_after |-> FALSE,
-     claimed_after_exit |-> FALSE, refused |-> FALSE, nest |-> nest, throw |-> throw, helpers |-> 0]
+     claimed_after_exit |-> FALSE, refused |-> FALSE, nest |-> nest, throw |-> throw, helpers |-> 0,
+     helped |-> FALSE]
 
 Init ==
     /\ slot = [s \in SlotIds |-> [epoch |-> 0, open |-> FALSE, active |-> 0, job |-> 0, left |-> 0]]
@@ -211,7 +216,10 @@ CallerEnter(t, f) ==
     /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
 
 \* none left: a call that never published has nothing to close
-CallerClaim(t, f) == Claim(t, f, IF f.k = 0 THEN "Return" ELSE "Close") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
+\* Stall: a caller whose job has helpers counted and none yet inside claims
+\* nothing, so only the workers its wake brought in can let it go on
+Stalled(f) == Stall /\ job[f.j].helpers > 0 /\ ~job[f.j].helped
+CallerClaim(t, f) == ~Stalled(f) /\ Claim(t, f, IF f.k = 0 THEN "Return" ELSE "Close") /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
 CallerClaimStore(t, f) == ClaimStore(t, f) /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
 
 CallerRun(t, f) ==
@@ -307,8 +315,14 @@ CallerWakeSome(t, f) ==
         asleep == {w \in Workers : stack[w] # <<>> /\ Top(w).pc = "ParkSleep"}
         woken(st, ws) == [w \in Threads |-> IF w \in ws THEN [st[w] EXCEPT ![Len(st[w])].pc = "ParkCompare"]
                                              ELSE st[w]]
+        \* FUTEX_WAKE wakes n of the threads asleep on the word, or all if fewer
+        \* (wake_wakes_none: none). A thread here that the C++ hadn't yet queued
+        \* in the kernel comes back from the kernel's own compare instead, to
+        \* the same next step, so the system may say it woke fewer (SchedulerTrace)
+        exactly == IF Broken("wake_wakes_none") \/ n <= 0 THEN 0
+                   ELSE IF n < Cardinality(asleep) THEN n ELSE Cardinality(asleep)
     IN /\ \E ws \in SUBSET asleep:
-              /\ Cardinality(ws) <= IF n > 0 THEN n ELSE 0  \* at most n: the kernel wakes what is asleep
+              /\ Cardinality(ws) = exactly
               /\ stack' = woken(SetTop(t, [f EXCEPT !.pc = "Claim", !.helpers = f.want, !.bumped = 0]), ws)
        /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked, busy>>
 
@@ -405,8 +419,9 @@ WorkerJoin(t, f) ==
 WorkerJoinLoad(t, f) ==
     LET free == busy < Cpus \/ Broken("join_ignores_busy")
     IN /\ busy' = IF free THEN busy + 1 ELSE busy
+       /\ job' = IF free THEN [job EXCEPT ![slot[f.k].job].helped = TRUE] ELSE job
        /\ Go(t, [f EXCEPT !.pc = "Claim", !.j = slot[f.k].job, !.joined = TRUE, !.counted = free])
-       /\ UNCHANGED <<slot, job, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
+       /\ UNCHANGED <<slot, jobs, calls, wake, spinning, live, wanted, indexes, promised, gate, interrupt, forked>>
 
 \* a worker with no core gives its job up: it took none as it joined, or more
 \* threads are busy than there are cores, and it takes itself out of their

@@ -1735,7 +1735,7 @@ def cmd_genmc(args) -> None:
 MODEL_BASE = {
     "Callers": 1, "Calls": 2, "Cap": 1, "NSlots": 2, "Items": 2, "ThrowAt": 0, "NestAt": 0,
     "Interrupt": False, "SpawnFails": False, "IdleExit": False, "Fork": False, "AtExit": False,
-    "FirstClaim": 1,
+    "FirstClaim": 1, "Stall": False,
 }  # fmt: skip
 MODEL_SCENARIOS = {
     "two sequential calls": ({}, 130_000),
@@ -1747,6 +1747,9 @@ MODEL_SCENARIOS = {
     "fork": ({"Calls": 1, "Cap": 2, "Fork": True}, 240_000),
     "the interpreter exits": ({"Calls": 1, "AtExit": True}, 3_400),
     "a nested call": ({"Calls": 1, "NestAt": 1}, 95_000),
+    # a caller that claims nothing more until a helper is inside: its second
+    # call's wake alone must bring in the worker its first left asleep (L1)
+    "a stalled caller's wake": ({"Stall": True}, 95_000),
     "two callers, one slot": ({"Callers": 2, "Calls": 1, "NSlots": 1, "Cpus": 3}, 450_000),
     "two callers, two slots": ({"Callers": 2, "Calls": 1, "Cpus": 3}, 2_500_000),
     # a caller on every core: workers find none free, and give theirs up
@@ -1781,6 +1784,8 @@ MODEL_MUTATIONS = {
     "join_ignores_busy": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
     # a worker holding more than a first claim as its caller waits for it
     "worker_claims_grow": ("P5", {"Calls": 1}),
+    # a wake that wakes none of the sleepers it asked for
+    "wake_wakes_none": ("L1", {"Stall": True}),
 }
 MODEL_PROPERTIES = ["S1", "S2", "S3", "P1", "P2", "R", "X", "E", "B", "P5"]
 # no run of TLC takes this long but one that can't end: a model whose state

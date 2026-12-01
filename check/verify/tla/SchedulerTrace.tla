@@ -51,10 +51,11 @@ SameChoice(t, r) ==
     /\ r.action = "CallerWake" => After(t).more = r.arg[1]
     /\ r.action = "CallerPublish" /\ r.arg[1] # 0 => After(t).k = r.arg[1]
     /\ r.action = "CallerPublish" /\ r.arg[1] = 0 => After(t).pc = "Claim"
-    \* a wake wakes as many sleepers as the system said it woke
+    \* a wake wakes at least as many sleepers as the system said it woke: those
+    \* the C++ hadn't queued in the kernel yet come back from its compare
     /\ r.action = "CallerWakeSome" =>
            Cardinality({w \in Workers : stack[w] # <<>> /\ Top(w).pc = "ParkSleep" /\ stack'[w] # <<>>
-                                        /\ stack'[w][Len(stack'[w])].pc = "ParkCompare"}) = r.arg[1]
+                                        /\ stack'[w][Len(stack'[w])].pc = "ParkCompare"}) >= r.arg[1]
 
 \* a thread's own steps between records: its items, or a sleep's timeout
 Local(t) ==
