@@ -7,10 +7,10 @@
 //   vertex, and no vertex goes unused
 // - every coordinate is within the bound, and the output is at most the 43
 //   bytes per byte of input `parse` documents
-// - every arc and conic is a piece of at most MAX_ARC that `format` writes
-//   as one `A` command: an arc's three points on one circle, the middle
-//   halfway along it, its center finite and within the bound; a conic's
-//   weight between 1/2 and 1
+// - every arc and conic is a piece of at most MAX_ARC (give or take
+//   PARSE_SLACK) that `format` writes as one `A` command: an arc's three
+//   points on one circle, the middle halfway along it, its center finite and
+//   within the bound; a conic's weight between 1/2 (less PARSE_SLACK) and 1
 // - `format` writes it all at 17 digits, and that parses completely. Every
 //   segment's end comes back bit for bit, in order, and without arcs or
 //   conics everything does. An arc's halfway point and center, and a
@@ -104,7 +104,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             if (std::abs(before - after) > (1e-6 * (before + after)) + (1e-14 * largest)) {
                 __builtin_trap();
             }
-        } else if (!(segment.kind_data[0] >= svgpath::MAX_ARC_HALF_COSINE && segment.kind_data[0] < 1.0) ||
+        } else if (!(segment.kind_data[0] >= svgpath::MAX_ARC_HALF_COSINE - svgpath::PARSE_SLACK &&
+                     segment.kind_data[0] < 1.0) ||
                    segment.kind_data[1] != 0.0) {
             __builtin_trap();  // its weight
         }

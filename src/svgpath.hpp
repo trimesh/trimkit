@@ -18,7 +18,8 @@
 // that closes it. Relative commands are resolved, H and V become lines, and
 // S and T reflections become explicit control points.
 //
-// Arcs are split into pieces of at most MAX_ARC (120 degrees). An arc whose
+// Arcs are split into pieces of at most MAX_ARC (120 degrees, give or take
+// PARSE_SLACK, so a piece of exactly 120 written back is one). An arc whose
 // radii are equal becomes ARC pieces: three points on a circle. Any other
 // becomes CONIC pieces: an exact rational quadratic Bezier, which affine
 // transforms carry exactly. `format` writes ARC and CONIC pieces as `A`
@@ -62,8 +63,8 @@ struct SvgSegment {
     // second control, then end; -1 where the kind has none
     std::int64_t points[4];
     // what the kind needs beyond its points: an ARC's center, x and y, as
-    // `parse` computed it, the same for every piece of one arc, which
-    // `format` never reads; a CONIC's weight, the cosine of half its sweep,
+    // `parse` computed it, the same for every piece of one arc and of arcs
+    // drawn on around one circle (SAME_CENTER), which `format` never reads; a CONIC's weight, the cosine of half its sweep,
     // then 0; zeros for any other kind
     double kind_data[2];
 };
@@ -83,10 +84,22 @@ static constexpr double COORDINATE_LIMIT = 1e30;
 // MAX_ARC is 120 degrees, held as the cosine of half of it. A conic's weight
 // is the cosine of half its sweep, so this is also the smallest weight.
 static constexpr double MAX_ARC_HALF_COSINE = 0.5;
-// How far past MAX_ARC, in cosines, `format` lets a piece run before
-// splitting it. A piece `parse` made at most MAX_ARC, recomputed from its
-// rounded points, can land just past it, and shouldn't be split again.
+// How far past MAX_ARC, in cosines, `format` lets a piece run before it
+// splits it, and `parse` half that. A piece at most MAX_ARC, written and read
+// back, is recomputed from its rounded points and can land just past it:
+// split again, the path would come back with more pieces than it was written
+// with. Half, so that no piece `parse` makes, recomputed by `format`, is
+// within rounding of where `format` splits.
 static constexpr double SPLIT_SLACK = 1e-6;
+static constexpr double PARSE_SLACK = SPLIT_SLACK / 2;
+// How far apart, over the center's largest coordinate plus the radius,
+// two circles' centers may be and be one circle. `format` writes each piece
+// as its own `A` command, and each command's center is computed from its own
+// endpoints and radius: a circle's pieces came back with centers up to 8
+// ULPs of that apart. Two circles through one point this close are one as
+// far as doubles can say, and an importer tells a circle's pieces by their
+// centers being equal.
+static constexpr double SAME_CENTER = 1e-12;
 
 static inline bool within(double value) {
     return std::abs(value) <= COORDINATE_LIMIT;  // false for NaN, too
@@ -507,6 +520,17 @@ static inline void add_arc(SvgPen* pen, double end_x, double end_y, double radiu
             add_line(pen, end_x, end_y);
             return;
         }
+        // drawn on from an ARC piece of the same circle, it takes that
+        // piece's center, bit for bit (SAME_CENTER)
+        const SvgSegment* last = pen->out->segments.empty() ? nullptr : &pen->out->segments.back();
+        if (last != nullptr && last->kind == ARC && pen->vertex >= 0 && last->points[3] == pen->vertex) {
+            const double reach_of = std::max(std::abs(center[0]), std::abs(center[1])) + radius_x;
+            if (std::abs(center[0] - last->kind_data[0]) <= SAME_CENTER * reach_of &&
+                std::abs(center[1] - last->kind_data[1]) <= SAME_CENTER * reach_of) {
+                center[0] = last->kind_data[0];
+                center[1] = last->kind_data[1];
+            }
+        }
     }
 
     SvgKind kind = circle ? ARC : CONIC;
@@ -514,7 +538,7 @@ static inline void add_arc(SvgPen* pen, double end_x, double end_y, double radiu
     double through[4][2];  // each piece's halfway point (ARC) or control (CONIC)
     double ends[4][2];     // each piece's end: the last is the arc's own
     double weights[4] = {};
-    if (h >= MAX_ARC_HALF_COSINE) {
+    if (h >= MAX_ARC_HALF_COSINE - PARSE_SLACK) {
         // One piece. Its middle is (1 - h) along the normal and its control
         // (1/h - h): both computed as reach^2 over something, as 1 - h
         // cancels for a short arc
@@ -530,7 +554,7 @@ static inline void add_arc(SvgPen* pen, double end_x, double end_y, double radiu
         // each ARC piece's halfway point, is halfway along the arc between
         // two unit vectors from the center, their difference turned a
         // quarter turn in the direction of travel
-        count = h >= -MAX_ARC_HALF_COSINE ? 2 : 4;
+        count = h >= -MAX_ARC_HALF_COSINE - PARSE_SLACK ? 2 : 4;
         const auto halfway = [turn](const double* from, const double* to, double* unit) {
             const double difference_x = to[0] - from[0];
             const double difference_y = to[1] - from[1];

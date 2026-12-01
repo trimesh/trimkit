@@ -405,6 +405,97 @@ def test_string_hand_built_arcs():
             X.svg_string(vertices, segment(CONIC, [0, 4, -1, 1], (weight, 0.0)))
 
 
+def one_center_per_circle(segments: np.ndarray, subpaths: np.ndarray) -> None:
+    # every ARC piece of one subpath (each drawn on one circle here) carries
+    # the same center, bit for bit: what an importer compares to tell the
+    # pieces of one circle
+    for subpath in np.unique(subpaths):
+        centers = segments["kind_data"][subpaths == subpath]
+        assert (centers == centers[0]).all(), f"subpath {subpath}: {centers.tolist()}"
+
+
+def subpath_of(segments: np.ndarray) -> np.ndarray:
+    # each segment's subpath: a new one wherever a segment doesn't start on
+    # the vertex the last ended on
+    points = segments["points"]
+    return np.cumsum(np.r_[True, points[1:, 0] != points[:-1, 3]])
+
+
+@pytest.mark.parametrize("turn", [1, -1])
+@pytest.mark.parametrize("pieces", [3, 4, 5, 7])
+def test_hand_built_circles_round_trip(pieces, turn):
+    # circles as hand-built ARC rows of 360 / pieces degrees, at most 120 and
+    # exactly 120 for three, around random centers: written at 17 digits and
+    # parsed back they are the same number of ARC pieces, one center a circle.
+    # A piece of exactly 120 degrees, recomputed from its rounded points, can
+    # land just past 120, and was split again; each written as its own `A`,
+    # each came back with its own center, a few ULPs from the next
+    rng = np.random.default_rng(pieces)
+    count = 300
+    centers = rng.uniform(-200, 200, (count, 2)) * 10.0 ** rng.integers(-3, 4, (count, 1))
+    radii = rng.uniform(0.01, 100, count) * 10.0 ** rng.integers(-2, 3, count)
+    steps = np.arange(2 * pieces + 1, dtype=np.float64)
+    angles = rng.uniform(0, 2 * np.pi, (count, 1)) + turn * steps * np.pi / pieces
+    vertices = centers[:, None] + radii[:, None, None] * np.stack([np.cos(angles), np.sin(angles)], -1)
+    vertices[:, -1] = vertices[:, 0]
+    per = 2 * pieces + 1
+    first = np.arange(count, dtype=np.int64)[:, None] * per + 2 * np.arange(pieces, dtype=np.int64)
+    segments = np.zeros(count * pieces, X.SvgSegment)
+    segments["kind"] = ARC
+    segments["points"] = np.stack([first, first + 1, np.full_like(first, -1), first + 2], -1).reshape(-1, 4)
+    segments["kind_data"] = np.repeat(centers, pieces, axis=0)
+    again_vertices, again = X.svg_parse(X.svg_string(vertices.reshape(-1, 2), segments, digits=17))
+    assert again["kind"].tolist() == segments["kind"].tolist()
+    assert len(again_vertices) == count * per
+    one_center_per_circle(again, subpath_of(again))
+    assert np.allclose(again["kind_data"], segments["kind_data"], rtol=1e-12, atol=1e-12 * radii.max())
+
+
+def on_ellipse(center, rx: float, ry: float, angle: float) -> list[float]:
+    return [float(center[0] + rx * np.cos(angle)), float(center[1] + ry * np.sin(angle))]
+
+
+@pytest.mark.parametrize("sweep", [0, 1])
+@pytest.mark.parametrize("radii", ["circle", "ellipse"])
+def test_arcs_of_every_sweep_round_trip(sweep, radii):
+    # random arcs of every sweep, either way round, and whole circles as three
+    # arcs: written back and parsed again they are the same pieces
+    # (`svg_round_trip`), and in both parses every piece of one circle
+    # carries one center, exactly
+    rng = np.random.default_rng(sweep + 2 * (radii == "circle"))
+    parts = []
+    for index in range(400):
+        center = rng.uniform(-100, 100, 2)
+        rx = float(rng.uniform(0.1, 50))
+        ry = rx if radii == "circle" else float(rng.uniform(0.1, 50))
+        rotation = float(rng.uniform(0, 360))
+        start, through = rng.uniform(0, 2 * np.pi, 2).tolist()
+        # every fifth exactly 120 or 240 degrees round, every seventh a whole circle
+        through = start + [np.pi * 2 / 3, np.pi * 4 / 3][index % 2] if index % 5 == 0 else through
+        sweep_angle = (through - start) % (2 * np.pi)
+        sx, sy = on_ellipse(center, rx, ry, start)
+        ex, ey = on_ellipse(center, rx, ry, start + (sweep_angle if sweep else -sweep_angle))
+        large = int(sweep_angle > np.pi)
+        if index % 7 == 0:
+            # three commands of 120 degrees: two half circles would do, but a
+            # half circle's center is ill-conditioned (its chord a diameter,
+            # rounding moves it by the square root of the precision), so two
+            # read from 17 digits are circles some 1e-8 apart
+            turn = 1 if sweep else -1
+            ends = [on_ellipse(center, rx, ry, start + turn * k * 2 * np.pi / 3) for k in (1, 2)] + [[sx, sy]]
+            parts.append(
+                f"M{sx!r} {sy!r} " + " ".join(f"A{rx!r} {ry!r} 0 0 {sweep} {x!r} {y!r}" for x, y in ends)
+            )
+        else:
+            parts.append(f"M{sx!r} {sy!r} A{rx!r} {ry!r} {rotation!r} {large} {sweep} {ex!r} {ey!r}")
+    d = " ".join(parts)
+    assert len(X.svg_parse(d)[1]) >= len(parts)  # every arc parsed, none malformed
+    written = svg_round_trip(d)
+    for _, segments in (X.svg_parse(d), X.svg_parse(written)):
+        arcs = segments["kind"] == ARC
+        one_center_per_circle(segments[arcs], subpath_of(segments)[arcs])
+
+
 def test_string_close_is_by_vertex():
     # a close returns to its subpath's first vertex, by index: the same
     # coordinates in another vertex are not a close
