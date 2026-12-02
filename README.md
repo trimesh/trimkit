@@ -380,7 +380,7 @@ The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/t
 ![64 spinning shapes, traced one ray per pixel](https://raw.githubusercontent.com/trimesh/trimkit/main/docs/assets/rays.png)
 
 ```
-129,600 rays against 64 instances of 3,340 faces in 4.4 ms: 29.3 M rays/s
+518,400 rays against 64 instances of 3,340 faces in 14.0 ms: 37.0 M rays/s
 ```
 
 The same field spins live in the browser on trimkit.wasm: [trimesh.github.io/trimkit/examples/rays](https://trimesh.github.io/trimkit/examples/rays/).

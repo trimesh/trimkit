@@ -11,7 +11,7 @@ function Front() {
   return (
     <Layout root="" here="">
       <h1>
-        trim<em>kit</em>
+        trim<span class="kit">kit</span>
       </h1>
       <Markdown text={opening} />
       <figure class="wide">

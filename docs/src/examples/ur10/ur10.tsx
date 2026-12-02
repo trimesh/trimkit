@@ -86,7 +86,7 @@ render(
       <code>collides</code> call every physics step; drag the sphere to start somewhere else. When things settle, the
       arm plans again. <b>Python</b> is <code>examples/ur10.py</code> as it ran.
     </p>
-    <p class="note">
+    <p class="credit">
       The arm is Universal Robots' UR10e description (BSD-3-Clause), and the gripper the Robotiq 2F-85 from
       a-price/robotiq_arg85_description (BSD): both as <code>robot_descriptions</code> fetches them.
     </p>

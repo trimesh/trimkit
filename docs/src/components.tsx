@@ -1,9 +1,7 @@
 // What every page shares: the masthead and footer, code, tabs, figures, and
 // one API entry as the reference shows it
-import "@fontsource/newsreader/400.css";
-import "@fontsource/newsreader/400-italic.css";
-import "@fontsource/newsreader/500.css";
-import "@fontsource/newsreader/600.css";
+import "@fontsource-variable/source-serif-4/opsz.css";
+import "@fontsource-variable/source-serif-4/opsz-italic.css";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
 import "./site.scss";

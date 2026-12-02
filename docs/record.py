@@ -166,4 +166,4 @@ film.animations.append(
 film.set_camera(angles=np.radians([70, 0, -35]), distance=2.1, center=[0.5, 0.0, 0.4])
 film.animate(0.0)
 film.export(assets / "ur10.glb")
-film.render(assets / "ur10.webp", resolution=(800, 450), fps=15, background=[13, 12, 11, 255])
+film.render(assets / "ur10.webp", resolution=(1200, 675), fps=15, background=[13, 12, 11, 255])

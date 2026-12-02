@@ -96,7 +96,7 @@ if __name__ == "__main__":
     meshes = shapes()
     scene = trimkit.RayScene([(m.vertices, m.faces) for m in meshes])
     matrices, index = field(1.0)
-    width, height = 480, 270
+    width, height = 960, 540
     origin, directions = camera(width, height, np.array([0.0, -7.5, 6.0]), fov=40.0)
 
     tic = time.perf_counter()

@@ -11,8 +11,8 @@ export interface Stats {
   hits: number;
 }
 const SIDE = 8,
-  WIDTH = 320,
-  HEIGHT = 180;
+  WIDTH = 640,
+  HEIGHT = 360;
 // every shape's transform at `seconds` (row-major) and which mesh it places: rays.py's `field`
 function field(seconds: number) {
   const matrices = new Float64Array(16 * SIDE * SIDE),
@@ -95,15 +95,15 @@ export async function mount(canvas: HTMLCanvasElement, report: (stats: Stats) =>
     const ms = performance.now() - tic;
 
     // #region boilerplate: shade each hit by its face's normal turned by its shape, as rays.py does
-    for (let p = 0; p < WIDTH * HEIGHT; p++) image.data.set([13, 12, 11, 255], 4 * p);
+    const turns = Array.from({ length: SIDE * SIDE }, (_, i) => new Matrix4().fromArray(matrices, 16 * i).transpose());
+    const pixels = new Uint32Array(image.data.buffer).fill(0xff0b0c0d); // the page's ink, as little-endian RGBA
     for (let s = 0; s < rays.length; s++) {
       const i = Number(instances[s]),
-        mesh = Number(index[i]),
-        turn = new Matrix4().fromArray(matrices, 16 * i).transpose();
-      normal.fromArray(data.meshes[mesh].normals, 3 * Number(faces[s])).transformDirection(turn);
+        mesh = Number(index[i]);
+      normal.fromArray(data.meshes[mesh].normals, 3 * Number(faces[s])).transformDirection(turns[i]);
       const lit = 0.25 + 0.75 * Math.min(Math.max(normal.dot(light), 0), 1);
-      const color = mesh === 1 ? [224, 40, 122] : [216, 208, 194];
-      image.data.set([...color.map((c) => c * lit), 255], 4 * Number(rays[s]));
+      const [r, g, b] = mesh === 1 ? [224, 40, 122] : [216, 208, 194];
+      pixels[Number(rays[s])] = 0xff000000 | ((b * lit) << 16) | ((g * lit) << 8) | (r * lit);
     }
     context.putImageData(image, 0, 0);
     report({ ms, rays: WIDTH * HEIGHT, hits: rays.length });

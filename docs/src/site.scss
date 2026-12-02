@@ -11,7 +11,7 @@
   --accent-deep: #8a1538;
   --code: #17140f;
   --measure: 68ch;
-  --serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --serif: "Source Serif 4 Variable", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
   color-scheme: dark;
 }
@@ -103,8 +103,7 @@ h1 {
   line-height: 1.1;
   letter-spacing: -0.01em;
   margin: 0 0 0.5rem;
-  em {
-    font-style: normal;
+  .kit {
     color: var(--accent);
   }
 }
@@ -366,4 +365,11 @@ details.fold {
       color: var(--accent);
     }
   }
+}
+
+// small print, in the flow of the page
+.credit {
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--muted);
 }

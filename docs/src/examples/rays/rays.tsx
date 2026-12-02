@@ -35,7 +35,7 @@ render(
         .then((d) => d.output),
       caption: (
         <>
-          <code>examples/rays.py</code> traces the same field one second in, at 480 by 270, on every core.
+          <code>examples/rays.py</code> traces the same field one second in, at 960 by 540, on every core.
         </>
       ),
       source: "rays.py",
