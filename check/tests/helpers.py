@@ -237,11 +237,19 @@ def heap_in_use() -> int | None:
     return info.uordblks + info.hblkhd
 
 
+def refused_here(name: str) -> bool:
+    """
+    Whether public call `name` refuses to run at all on this machine: draco
+    and meshopt on a big-endian one.
+    """
+    return name.startswith(LITTLE_ENDIAN_ONLY) and not LITTLE_ENDIAN
+
+
 def runs_here(name: str) -> None:
     """
     Skip a test of public call `name` where it refuses to run at all, with why.
     """
-    if name.startswith(LITTLE_ENDIAN_ONLY) and not LITTLE_ENDIAN:
+    if refused_here(name):
         pytest.skip(
             "draco and meshopt refuse big-endian machines, as test_draco_refuses_only_big_endian asserts"
         )
@@ -1468,11 +1476,11 @@ def _check_warnings(caught, arguments: dict, variant: Variant | None) -> None:
 def _check_refusal(name: str, refused: BaseException, variant: Variant | None) -> None:
     if isinstance(refused, KeyboardInterrupt):
         raise refused
-    big_endian = isinstance(refused, NotImplementedError) and name.startswith(LITTLE_ENDIAN_ONLY)
+    big_endian = isinstance(refused, NotImplementedError) and refused_here(name)
     # not RuntimeError, which draco_decode documents: a trap in the sandbox's
     # guest is a draco bug to find and patch, as a native crash would be
     contract = (ValueError, TypeError, MemoryError)
-    if not isinstance(refused, contract) and not (big_endian and not LITTLE_ENDIAN):
+    if not isinstance(refused, contract) and not big_endian:
         raise AssertionError(f"{name} raised outside the error contract") from refused
     if variant is None or variant.answers:
         raise AssertionError(f"{name} refused {variant}") from refused

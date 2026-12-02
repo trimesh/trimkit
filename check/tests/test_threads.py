@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import CASES, call, cpus_allowed, run_python, runs_here, same_answers
+from helpers import CASES, call, cpus_allowed, refused_here, run_python, runs_here, same_answers
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
@@ -614,7 +614,9 @@ def test_answers_are_the_maps():
     import trimkit
 
     try:
-        for name in sorted(CASES):
+        # every call that runs here: test_draco_refuses_only_big_endian holds
+        # the rest to refusing
+        for name in sorted(n for n in CASES if not refused_here(n)):
             for size in ("small", "big"):
                 given = CASES[name].arguments(size)
                 for arguments in [] if given is None else [given] if isinstance(given, dict) else given:
