@@ -51,6 +51,9 @@ Copyright (c) 2012 Brandon Pelfrey
 #define __STDC_LIMIT_MACROS
 #include <stdint.h>
 #include <stdio.h>
+//// TRIMKIT PATCH: fix.stdlib-include
+#include <stdlib.h>
+//// TRIMKIT END PATCH
 #include <string.h>
 
 #ifndef XA_DEBUG

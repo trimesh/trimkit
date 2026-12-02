@@ -311,6 +311,50 @@ GUEST_LINK = (
 )
 GUEST_WASM2C = ("--module-name=guest",)
 
+# -- trimkit.wasm ------------------------------------------------------------------
+#
+# The library as one WebAssembly module, for hosts with no Python (wasmtime,
+# a browser): `uv run scripts wasm` builds it with the guest's toolchain and
+# flags, every part compiled in natively (draco too: the module is itself
+# the sandbox), and src/wasm.cpp as its one door in place of trimkit.cpp and
+# numpy.hpp. Its C++ exceptions are wasm's own, caught at every export, so a
+# refusal leaves the instance usable: the standard encoding (exnref), which
+# wasi-sdk's libc++ is built with, not clang's default legacy one. No LTO,
+# which can't link wasm exceptions (wasi-sdk issue 629)
+WASM_COMPILE = (
+    *(f for f in GUEST_COMPILE if f not in ("-fno-exceptions", "-flto")),
+    "-fwasm-exceptions",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+)
+# a reactor whose exports are src/wasm.cpp's, with its unwinder, and a stack
+# as big as a pool worker's (parallel.hpp, WORKER_STACK): the parts recurse
+# as deep here
+WASM_LINK = (
+    "--target=wasm32-wasip1",
+    "-fwasm-exceptions",
+    *(f for f in GUEST_LINK if not f.startswith("-Wl,-z,stack-size=")),
+    "-Wl,-z,stack-size=8388608",
+    "-lunwind",
+)
+
+
+def wasm_parts() -> list[Part]:
+    # every part but the sandbox's host and the allocator door, which the
+    # module has no use for: wasm's memory.grow refuses what doesn't fit
+    return [part for part in load().parts.values() if part.name not in ("sandbox", "allocator")]
+
+
+def wasm_sources() -> list[Path]:
+    # ours compiled into trimkit.wasm: each part's unit and the door
+    units = [part.source for part in wasm_parts() if part.source is not None]
+    return [*units, ROOT / "src" / "wasm.cpp"]
+
+
+def wasm_upstreams() -> list[Upstream]:
+    # what trimkit.wasm compiles in, each once
+    return list({u.name: u for part in wasm_parts() for u in part.upstreams}.values())
+
 
 def guest_sources() -> list[Path]:
     # ours compiled into the guest: each `guest` part's unit, and its runtime

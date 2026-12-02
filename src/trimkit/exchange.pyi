@@ -48,6 +48,14 @@ class DracoKind(enum.IntEnum):
       Vertex colors: float ones quantized to 10 bits by default.
     GENERIC
       Anything else, stored losslessly by default.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from trimkit import exchange
+    >>> kinds = np.array([exchange.DracoKind.POSITION, exchange.DracoKind.NORMAL], dtype=np.int64)
+    >>> kinds.tolist()
+    [0, 1]
     """
 
     POSITION = 0
@@ -77,6 +85,14 @@ class MeshoptMode(enum.IntEnum):
       Triangle indices: a count that is a multiple of 3, a byteStride of 2 or 4.
     INDICES
       Any other indices: a byteStride of 2 or 4.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from trimkit import exchange
+    >>> modes = np.array([exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptMode.TRIANGLES], dtype=np.int64)
+    >>> modes.tolist()
+    [0, 1]
     """
 
     ATTRIBUTES = 0
@@ -106,6 +122,15 @@ class MeshoptFilter(enum.IntEnum):
       float32 values from an exponent and a 24 bit mantissa: a byteStride that is a multiple of 4.
     COLOR
       RGBA colors from YCoCg, normalized 8 or 16 bit: a byteStride of 4 or 8 (KHR_meshopt_compression).
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from trimkit import exchange
+    >>> mode, octahedral = exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptFilter.OCTAHEDRAL
+    >>> layouts = np.array([[100, 8, mode, octahedral]], dtype=np.int64)
+    >>> layouts.tolist()
+    [[100, 8, 0, 1]]
     """
 
     NONE = 0
@@ -320,6 +345,13 @@ class SvgKind(enum.IntEnum):
       A circular arc of at most 120 degrees: points start, the point halfway along it, -1, end, and kind_data its center. A with equal radii.
     CONIC
       An elliptical arc of at most 120 degrees, an exact rational quadratic Bezier: points start, control, -1, end, and kind_data its weight, then 0. A with unequal radii.
+
+    Examples
+    --------
+    >>> from trimkit import exchange
+    >>> vertices, segments = exchange.svg_parse("M 0 0 L 1 0 Q 2 0 2 1")
+    >>> [exchange.SvgKind(kind).name for kind in segments["kind"]]
+    ['LINE', 'QUADRATIC']
     """
 
     LINE = 0

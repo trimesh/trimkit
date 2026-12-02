@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -253,6 +254,198 @@ struct Instances {
         return given_matrices ? matrices.data() + (16 * i) : IDENTITY_TRANSFORM;
     }
 };
+
+// The arrays a query names its instances by, as a door (numpy.hpp,
+// src/wasm.cpp) found them, their dtype and shape checked and their values
+// not yet looked at: `index_rows` int64 and `matrix_rows` 4x4 float64
+// row-major, each read only when given
+struct InstanceArrays {
+    bool given_index = false;
+    const std::int64_t* index = nullptr;
+    std::size_t index_rows = 0;
+    bool given_matrices = false;
+    const double* matrices = nullptr;
+    std::size_t matrix_rows = 0;
+};
+
+// whether a query's arrays are exactly the ones `instances` was read from:
+// each given or not, and the same bytes, which were checked when it was read
+inline bool same_instances(const InstanceArrays& arrays, const Instances& instances) {
+    if (arrays.given_index != instances.given_index || arrays.given_matrices != instances.given_matrices) {
+        return false;
+    }
+    const bool same_index = !arrays.given_index || (arrays.index_rows == instances.index.size() &&
+                                                    std::memcmp(arrays.index, instances.index.data(),
+                                                                arrays.index_rows * sizeof(std::int64_t)) == 0);
+    return same_index && (!arrays.given_matrices || (16 * arrays.matrix_rows == instances.matrices.size() &&
+                                                     std::memcmp(arrays.matrices, instances.matrices.data(),
+                                                                 instances.matrices.size() * sizeof(double)) == 0));
+}
+
+// A query's instances read: each array copied once and the copy checked, the
+// one place any of this is checked. Values finite and bounded, one row per
+// instance, meshes in range, a last row of [0, 0, 0, 1], and for a scene
+// that takes only rigid transforms (`rigid`), a rotation. A scene whose
+// transforms need only be invertible checks that where it inverts them
+inline Instances read_instances(const InstanceArrays& arrays, std::size_t mesh_count, bool rigid) {
+    Instances instances;
+    instances.given_index = arrays.given_index;
+    instances.given_matrices = arrays.given_matrices;
+    instances.count = mesh_count;
+    if (instances.given_index) {
+        instances.index.assign(arrays.index, arrays.index + arrays.index_rows);
+        instances.count = instances.index.size();
+    }
+    if (instances.given_matrices) {
+        const std::size_t rows = arrays.matrix_rows;
+        instances.matrices.resize(16 * rows);
+        if (count_beyond(arrays.matrices, 16 * rows, COORDINATE_LIMIT, instances.matrices.data()) != 0) {
+            refuse(std::string("instance_matrices must be finite and within ") + COORDINATE_LIMIT_TEXT);
+        }
+        if (instances.given_index && rows != instances.count) {
+            refuse("instance_index and instance_matrices must have one row per instance");
+        }
+        instances.count = rows;
+    }
+    if (!instances.given_index && instances.count != mesh_count) {
+        refuse("without instance_index there is one instance per mesh");
+    }
+    for (std::size_t i = 0; i < instances.count; i++) {
+        if (instances.given_index && !indexes(instances.index[i], mesh_count)) {
+            refuse("instance_index names a mesh out of range at instance " + std::to_string(i));
+        }
+        const double* m = instances.matrix(i);
+        if (m[12] != 0.0 || m[13] != 0.0 || m[14] != 0.0 || m[15] != 1.0) {
+            refuse("instance_matrices must be affine: the last row of instance " + std::to_string(i) +
+                   " is not [0, 0, 0, 1]");
+        }
+        if (rigid && !is_rigid(m)) {
+            refuse("instance_matrices must be rigid: instance " + std::to_string(i) +
+                   " rotates by a matrix that isn't a rotation");
+        }
+    }
+    return instances;
+}
+
+// `rows` faces of 3 int64 indices, as a door found them, copied as the index
+// type a vendored library uses: every index checked against `vertex_count`
+// and, for uint32, the mesh against its range. Refused naming `name`
+template <typename Index>
+std::vector<Index> read_indices(const std::int64_t* values, std::size_t rows, std::size_t vertex_count,
+                                const std::string& name) {
+    if constexpr (sizeof(Index) < sizeof(std::size_t)) {
+        if (vertex_count >= std::numeric_limits<Index>::max() || rows >= std::numeric_limits<Index>::max() / 3) {
+            refuse("this mesh is too large to index with uint32");
+        }
+    }
+    std::vector<Index> indices(3 * rows);
+    // one branchless pass, which vectorizes: copy every index and count those
+    // out of range (a negative index wraps to a huge unsigned one)
+    std::size_t violations = 0;
+    for (std::size_t i = 0; i < indices.size(); i++) {
+        // read once: what is checked is what is kept
+        const std::int64_t index = values[i];
+        violations += static_cast<std::uint64_t>(index) >= vertex_count ? 1U : 0U;
+        indices[i] = static_cast<Index>(index);
+    }
+    if (violations != 0) {
+        // the rare refusal pays for finding the row to name, in the array as
+        // it is now: the last row, if someone has changed it since
+        std::size_t bad = 0;
+        while (bad + 1 < indices.size() && static_cast<std::uint64_t>(values[bad]) < vertex_count) {
+            bad++;
+        }
+        refuse(name + " index a vertex out of range at row " + std::to_string(bad / 3));
+    }
+    return indices;
+}
+
+// An encode's attribute as a door found it: `ndim` dimensions, `rows` by
+// `columns` (1 for (n,))
+struct DracoAttributeShape {
+    std::size_t ndim = 0;
+    std::size_t rows = 0;
+    std::size_t columns = 1;
+};
+
+// An encode's arguments as a door found them (draco_encode_mesh), checked in
+// this order: each attribute (n,) or (n, c<=16) with the first one's `count`
+// rows, which sets its `components`, at least one and with vertices; `faces`,
+// `face_rows` of three indices, every one of them in range; `kinds`, one
+// DracoKind an attribute, which sets each one's `kind`; and `bits` of
+// quantization from 0, lossless, to DRACO_MOST_QUANTIZATION_BITS, or none for
+// each kind's default. Answers the faces as uint32 triangles
+inline std::vector<std::uint32_t> read_draco_encode(std::vector<DracoAttributeInput>* attributes,
+                                                    const std::vector<DracoAttributeShape>& shapes,
+                                                    const std::int64_t* faces, std::size_t face_rows,
+                                                    const std::int64_t* kinds, std::size_t kind_count,
+                                                    std::optional<std::int64_t> bits, std::size_t* count) {
+    *count = shapes.empty() ? 0 : shapes[0].rows;
+    for (std::size_t i = 0; i < shapes.size(); i++) {
+        const DracoAttributeShape& shape = shapes[i];
+        if (shape.ndim < 1 || shape.ndim > 2 || shape.columns < 1 || shape.columns > 16 || shape.rows != *count) {
+            refuse("attributes[" + std::to_string(i) + "] must be (n,) or (n, c<=16) like the rest");
+        }
+        (*attributes)[i].components = shape.columns;
+    }
+    if (shapes.empty()) {
+        refuse("at least one attribute is required");
+    }
+    if (*count == 0) {
+        refuse("draco can't encode a primitive without vertices");
+    }
+    std::vector<std::uint32_t> triangles = read_indices<std::uint32_t>(faces, face_rows, *count, "faces");
+    if (kind_count != attributes->size()) {
+        refuse("kinds must have one entry per attribute");
+    }
+    for (std::size_t i = 0; i < kind_count; i++) {
+        if (!indexes(kinds[i], DRACO_KINDS)) {
+            refuse("kinds[" + std::to_string(i) + "] is not a DracoKind");
+        }
+        (*attributes)[i].kind = static_cast<std::uint8_t>(kinds[i]);
+    }
+    if (bits && (*bits < 0 || *bits > DRACO_MOST_QUANTIZATION_BITS)) {
+        refuse("quantization_bits must be from 0, lossless, to " + std::to_string(DRACO_MOST_QUANTIZATION_BITS));
+    }
+    return triangles;
+}
+
+// How a boxes argument of these `extents` reads (numpy.hpp, src/wasm.cpp).
+// With the boxes' `dimension` it is queries: one, (2d,) flat as
+// (min..., max...) or (2, d) as two corners, or many, (q, 2d) or (q, 2, d),
+// told apart by the last extent as 2d is never d. With 0 it is a tree's own
+// boxes, many only, and the last extent says the dimension the same way: 2
+// or 3. Every form is (count, 2, d) in memory. Any other shape isn't `valid`
+struct BoxQueryLayout {
+    std::size_t dimension = 0;
+    std::size_t count = 0;
+    bool one = false;
+    bool valid = false;
+};
+
+inline BoxQueryLayout box_query_layout(const std::size_t* extents, std::size_t ndim, std::size_t dimension) {
+    const std::size_t last = ndim == 0 ? 0 : extents[ndim - 1];
+    BoxQueryLayout layout;
+    // with none given, the batch's own: corners end in d and flat rows in 2d
+    const std::size_t d = dimension != 0 ? dimension : ndim == 3 ? last : last / 2;
+    layout.dimension = d;
+    layout.one = dimension != 0 && ((ndim == 1 && last == 2 * d) || (ndim == 2 && extents[0] == 2 && last == d));
+    const bool many = (ndim == 2 && last == 2 * d) || (ndim == 3 && extents[1] == 2 && last == d);
+    layout.valid = (d == 2 || d == 3) && (layout.one || many);
+    layout.count = !layout.valid ? 0 : layout.one ? 1 : extents[0];
+    return layout;
+}
+
+// the shapes `box_query_layout` takes, for a message
+inline std::string box_query_shapes(std::size_t dimension) {
+    if (dimension == 0) {
+        return "float64 of shape (*, 4), (*, 6), (*, 2, 2) or (*, 2, 3)";
+    }
+    const std::string d = std::to_string(dimension);
+    const std::string flat = std::to_string(2 * dimension);
+    return "float64 of shape (" + flat + ",) or (2, " + d + ") for one query, or (*, " + flat + ") or (*, 2, " + d +
+           ") for many";
+}
 
 // Rays' origins or directions, as a query gives them: `count` rows of three
 // at `data`, or one row that is every ray's (`one`, with a count of 1),
@@ -558,6 +751,30 @@ struct CollisionRow {
     double points[6];
     double normal[3];
 };
+// An answer's rows as the columns a door returns: pairs and faces 2 a row,
+// distances 1, points 6 (two corners of 3) and normals 3
+struct CollisionColumns {
+    std::vector<std::int64_t> pairs;
+    std::vector<std::int64_t> faces;
+    std::vector<double> distances;
+    std::vector<double> points;
+    std::vector<double> normals;
+};
+inline CollisionColumns collision_columns(const std::vector<Unset<CollisionRow>>& rows) {
+    const std::size_t count = rows.size();
+    CollisionColumns columns{std::vector<std::int64_t>(2 * count), std::vector<std::int64_t>(2 * count),
+                             std::vector<double>(count), std::vector<double>(6 * count),
+                             std::vector<double>(3 * count)};
+    for (std::size_t r = 0; r < count; r++) {
+        const CollisionRow& found = rows[r].value;
+        std::copy_n(found.pair, 2, &columns.pairs[2 * r]);
+        std::copy_n(found.faces, 2, &columns.faces[2 * r]);
+        columns.distances[r] = found.distance;
+        std::copy_n(found.points, 6, &columns.points[6 * r]);
+        std::copy_n(found.normal, 3, &columns.normals[3 * r]);
+    }
+    return columns;
+}
 // Whether two triangles share a point, each three corners (x, y, z) in one
 // frame, by separating axes: two convex shapes are apart exactly when their
 // corners project to intervals that don't meet along some direction, and for

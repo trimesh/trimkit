@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 20 232 110" width="232" height="110">
+  <!-- trimesh's strip of three triangles, with the last tipping clear of its
+       neighbour: the gap trimkit measures -->
+  <defs>
+    <linearGradient id="clear" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8a1538"/>
+      <stop offset="1" stop-color="#e0287a"/>
+    </linearGradient>
+  </defs>
+  <path d="M0 126.06l51.02-88.376 51.024 88.376z" fill="#d8d0c2"/>
+  <path d="M104.044 126.114l-51.06-88.376h102.118z" fill="#8c8590"/>
+  <path d="M106.044 126.06l51.023-88.376 51.019 88.376z" fill="url(#clear)" transform="rotate(-9 157.067 37.684)"/>
+</svg>

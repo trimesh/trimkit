@@ -1,0 +1,71 @@
+# The docs site (docs/): trimkit.wasm built and tested beside the extension
+# (`uv run scripts wasm`), the site's inputs generated from the code (`uv
+# run scripts site`), then the Preact site built and tested in docs/ and
+# published to GitHub Pages. Only main publishes: a run dispatched on any
+# other branch builds the same artifact, to download and look at, and
+# deploys nothing. Apart from release.yml, which it never slows.
+# Actions are pinned to the commit of their release; `uv run scripts update`
+# moves them.
+name: docs
+
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "src/**", "scripts/**", "examples/**", "vendor/**", "trimkit.toml", "README.md"]
+  workflow_dispatch: # by hand, on any branch: builds, and publishes only from main
+
+permissions: {}
+
+# one publish at a time, and a queued one finishes rather than being cancelled
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build the site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      # the published module is the tested one
+      - run: uv run scripts wasm
+      - run: uv run scripts site
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.x"
+      # the smallest host (examples/boxes.mjs) answers as the README says
+      - run: test "$(node --no-warnings examples/boxes.mjs docs/src/generated/trimkit.wasm)" = "BigInt64Array(2) [ 0n, 1n ]"
+      - working-directory: docs
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+          npx parcel build --no-source-maps --public-url /trimkit/
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: docs/dist
+
+  deploy:
+    name: publish to Pages
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write # publish the artifact
+      id-token: write # prove to Pages which workflow is publishing
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

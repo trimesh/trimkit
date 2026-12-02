@@ -42,16 +42,18 @@ namespace trimkit {
 
 // An enumeration from the one table its values come from: member i is
 // table[i].name, with table[i].doc as its docstring, and the class docstring
-// is `summary` then a numpy Attributes section naming every member
+// is `summary`, a numpy Attributes section naming every member, and its
+// `example`, an Examples section the tests run like every other
 template <typename Enum, typename Entry, std::size_t COUNT>
-static void bind_enum(const nb::module_& scope, const char* name, const char* summary, const Entry (&table)[COUNT]) {
+static void bind_enum(const nb::module_& scope, const char* name, const char* summary, const Entry (&table)[COUNT],
+                      const char* example) {
     // one per enumeration, alive as long as the module that shows it
     static const std::string DOC = [&] {
         std::string text = std::string(summary) + "\n\nAttributes\n----------\n";
         for (const Entry& entry : table) {
             text += std::string(entry.name) + "\n  " + entry.doc + "\n";
         }
-        return text;
+        return text + "\nExamples\n--------\n" + example;
     }();
     nb::enum_<Enum> bound(scope, name, nb::is_arithmetic(), DOC.c_str());
     for (std::size_t i = 0; i < COUNT; i++) {
@@ -291,7 +293,12 @@ static_assert(svgpath::LINE == 0 && svgpath::QUADRATIC == 1 && svgpath::CUBIC ==
               "SVG_KINDS lists svgpath's kinds in its order");
 
 static void bind_svg(nb::module_& m) {
-    trimkit::bind_enum<svgpath::SvgKind>(m, "SvgKind", "What drew an SvgSegment, its `kind` field.", SVG_KINDS);
+    trimkit::bind_enum<svgpath::SvgKind>(m, "SvgKind", "What drew an SvgSegment, its `kind` field.", SVG_KINDS,
+                                         R"(>>> from trimkit import exchange
+>>> vertices, segments = exchange.svg_parse("M 0 0 L 1 0 Q 2 0 2 1")
+>>> [exchange.SvgKind(kind).name for kind in segments["kind"]]
+['LINE', 'QUADRATIC']
+)");
 
     const nb::object segment_dtype = make_segment_dtype();
     m.attr("SvgSegment") = segment_dtype;
@@ -517,7 +524,7 @@ public:
         }
         // the default instances, each mesh once where it is, placed now
         trimkit::Instances instances =
-            trimkit::read_instances(trimkit::InstanceViews{}, scene_.size(), /*rigid=*/false);
+            trimkit::read_instances(trimkit::InstanceArrays{}, scene_.size(), /*rigid=*/false);
         const trimkit::GilReleased release;
         last_ = scene_.place(std::move(instances));
     }
@@ -527,7 +534,7 @@ public:
     Boxes boxes(const trimkit::InstanceMatrices& matrices_argument,
                 const trimkit::InstanceIndex& index_argument) const {
         trimkit::Instances instances = trimkit::read_instances(
-            trimkit::view_instances(index_argument, matrices_argument), scene_.size(), /*rigid=*/false);
+            trimkit::view_instances(index_argument, matrices_argument).arrays, scene_.size(), /*rigid=*/false);
         std::vector<double> boxes;
         {
             const trimkit::GilReleased release;
@@ -606,10 +613,10 @@ private:
             const nb::ft_lock_guard guard(last_lock_);
             last = last_;
         }
-        if (trimkit::same_instances(views, trimkit::RayMeshes::placed_from(*last))) {
+        if (trimkit::same_instances(views.arrays, trimkit::RayMeshes::placed_from(*last))) {
             return last;
         }
-        trimkit::Instances instances = trimkit::read_instances(views, scene_.size(), /*rigid=*/false);
+        trimkit::Instances instances = trimkit::read_instances(views.arrays, scene_.size(), /*rigid=*/false);
         std::shared_ptr<const trimkit::RayTopLevel> built;
         {
             const trimkit::GilReleased release;
@@ -969,7 +976,13 @@ static std::tuple<trimkit::Out<double>, trimkit::Out<std::int64_t>> triangulate(
 
 static void bind_triangulate(nb::module_& m) {
     trimkit::bind_enum<trimkit::TriangulateEngine>(m, "TriangulateEngine", "How `triangulate` fills a polygon.",
-                                                   TRIANGULATE_ENGINES);
+                                                   TRIANGULATE_ENGINES, R"(>>> import numpy as np
+>>> import trimkit
+>>> square = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+>>> vertices, faces = trimkit.triangulate(square, engine=trimkit.TriangulateEngine.CDT)
+>>> faces.shape
+(2, 3)
+)");
     m.def("triangulate", &triangulate, nb::arg("exterior"), nb::arg("interiors") = nb::tuple(), nb::kw_only(),
           nb::arg("engine").none() = nb::none(),
           R"(Triangulate a polygon with holes.
@@ -1330,6 +1343,7 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
     std::vector<trimkit::DracoAttributeInput> inputs(arrays.size());
     // only the glTF types: an encode refuses what an accessor can't be
     const nb::dlpack::dtype* gltf_end = std::begin(COMPONENT_DTYPES) + trimkit::DRACO_GLTF_COMPONENTS;
+    std::vector<trimkit::DracoAttributeShape> shapes(arrays.size());
     for (std::size_t i = 0; i < arrays.size(); i++) {
         const std::string name = "attributes[" + std::to_string(i) + "]";
         arrays[i] = trimkit::read_any(attributes[i], name);
@@ -1339,39 +1353,25 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
         }
         inputs[i].data = arrays[i].data();
         inputs[i].component = static_cast<trimkit::DracoComponent>(type - std::begin(COMPONENT_DTYPES));
-        inputs[i].components = arrays[i].ndim() == 2 ? arrays[i].shape(1) : 1;
-        if (arrays[i].ndim() < 1 || arrays[i].ndim() > 2 || inputs[i].components < 1 || inputs[i].components > 16 ||
-            arrays[i].shape(0) != arrays[0].shape(0)) {
-            trimkit::refuse(name + " must be (n,) or (n, c<=16) like the rest");
-        }
+        const std::size_t ndim = arrays[i].ndim();
+        shapes[i] = {ndim, ndim >= 1 ? arrays[i].shape(0) : 0, ndim == 2 ? arrays[i].shape(1) : 1};
     }
-    if (arrays.empty()) {
-        trimkit::refuse("at least one attribute is required");
-    }
-    const std::size_t count = arrays[0].shape(0);
-    if (count == 0) {
-        trimkit::refuse("draco can't encode a primitive without vertices");
-    }
-    const std::vector<std::uint32_t> triangles = trimkit::read_indices<std::uint32_t>(faces_argument, "faces", count);
-    if (kind_numbers.shape(0) != inputs.size()) {
-        trimkit::refuse("kinds must have one entry per attribute");
-    }
-    for (std::size_t i = 0; i < inputs.size(); i++) {
-        if (!trimkit::indexes(kind_numbers.data()[i], trimkit::DRACO_KINDS)) {
-            trimkit::refuse("kinds[" + std::to_string(i) + "] is not a DracoKind");
-        }
-        inputs[i].kind = static_cast<std::uint8_t>(kind_numbers.data()[i]);
-    }
-    if (bits_argument && (*bits_argument < 0 || *bits_argument > trimkit::DRACO_MOST_QUANTIZATION_BITS)) {
-        trimkit::refuse("quantization_bits must be from 0, lossless, to " +
-                        std::to_string(trimkit::DRACO_MOST_QUANTIZATION_BITS));
+    const trimkit::In<std::int64_t, -1, 3> faces = trimkit::view(faces_argument, "faces");
+    const std::optional<std::int64_t> bits =
+        bits_argument ? std::optional<std::int64_t>{std::int64_t{*bits_argument}} : std::nullopt;
+    // the vertices: the first attribute's rows, which every one must have
+    std::size_t count = 0;
+    std::vector<std::uint32_t> triangles;
+    {
+        const trimkit::GilReleased release;
+        triangles = trimkit::read_draco_encode(&inputs, shapes, faces.data(), faces.shape(0), kind_numbers.data(),
+                                               kind_numbers.shape(0), bits, &count);
     }
     std::vector<char> encoded;
     std::string refusal;
     {
         const trimkit::GilReleased release;
-        trimkit::sandbox_draco_encode(triangles, count, inputs, bits_argument ? std::int64_t{*bits_argument} : -1,
-                                      &encoded, &refusal);
+        trimkit::sandbox_draco_encode(triangles, count, inputs, bits.value_or(-1), &encoded, &refusal);
     }
     if (!refusal.empty()) {
         trimkit::refuse(refusal);
@@ -1478,14 +1478,30 @@ nb::typed<nb::list, nb::bytes> meshopt_encode(const trimkit::ByteRows& views_arg
 
 static void bind_compression(nb::module_& m) {
     trimkit::bind_enum<DracoKind>(m, "DracoKind", "What a draco attribute holds, as `draco_encode` takes it.",
-                                  DRACO_KIND_NAMES);
+                                  DRACO_KIND_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> kinds = np.array([exchange.DracoKind.POSITION, exchange.DracoKind.NORMAL], dtype=np.int64)
+>>> kinds.tolist()
+[0, 1]
+)");
     trimkit::bind_enum<trimkit::MeshoptMode>(
         m, "MeshoptMode", "How a meshopt bufferView is encoded: the extension's `mode`, by the same name.",
-        MESHOPT_MODE_NAMES);
+        MESHOPT_MODE_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> modes = np.array([exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptMode.TRIANGLES], dtype=np.int64)
+>>> modes.tolist()
+[0, 1]
+)");
     trimkit::bind_enum<trimkit::MeshoptFilter>(m, "MeshoptFilter",
                                                "What a meshopt bufferView's bytes are filtered by: the extension's "
                                                "`filter`, by the same name.",
-                                               MESHOPT_FILTER_NAMES);
+                                               MESHOPT_FILTER_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> mode, octahedral = exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptFilter.OCTAHEDRAL
+>>> layouts = np.array([[100, 8, mode, octahedral]], dtype=np.int64)
+>>> layouts.tolist()
+[[100, 8, 0, 1]]
+)");
     m.def("draco_encode", &draco_encode, nb::arg("faces"), nb::arg("attributes"), nb::arg("kinds"), nb::kw_only(),
           nb::arg("quantization_bits").none() = nb::none(),
           R"(Compress a glTF triangle primitive, keeping vertex order.
@@ -1732,25 +1748,12 @@ public:
 
     // from a query's rows, every field measured
     explicit CollisionResult(const std::vector<trimkit::Unset<trimkit::CollisionRow>>& rows) {
-        const std::size_t count = rows.size();
-        std::vector<std::int64_t> pairs(2 * count);
-        std::vector<std::int64_t> faces(2 * count);
-        std::vector<double> distances(count);
-        std::vector<double> points(6 * count);
-        std::vector<double> normals(3 * count);
-        for (std::size_t r = 0; r < count; r++) {
-            const trimkit::CollisionRow& found = rows[r].value;
-            std::copy_n(found.pair, 2, &pairs[2 * r]);
-            std::copy_n(found.faces, 2, &faces[2 * r]);
-            distances[r] = found.distance;
-            std::copy_n(found.points, 6, &points[6 * r]);
-            std::copy_n(found.normal, 3, &normals[3 * r]);
-        }
-        pairs_ = trimkit::to_numpy_rows(std::move(pairs), {2});
-        faces_ = trimkit::to_numpy_rows(std::move(faces), {2});
-        distances_ = trimkit::to_numpy(std::move(distances), {count});
-        points_ = trimkit::to_numpy_rows(std::move(points), {2, 3});
-        normals_ = trimkit::to_numpy_rows(std::move(normals), {3});
+        trimkit::CollisionColumns columns = trimkit::collision_columns(rows);
+        pairs_ = trimkit::to_numpy_rows(std::move(columns.pairs), {2});
+        faces_ = trimkit::to_numpy_rows(std::move(columns.faces), {2});
+        distances_ = trimkit::to_numpy(std::move(columns.distances), {rows.size()});
+        points_ = trimkit::to_numpy_rows(std::move(columns.points), {2, 3});
+        normals_ = trimkit::to_numpy_rows(std::move(columns.normals), {3});
     }
 
     std::size_t size() const { return pairs_.shape(0); }
@@ -1870,7 +1873,8 @@ private:
     // None, for one instance per mesh and the identity
     trimkit::Instances rigid_instances(const trimkit::InstanceMatrices& matrices_argument,
                                        const trimkit::InstanceIndex& index_argument) const {
-        return trimkit::read_instances(trimkit::view_instances(index_argument, matrices_argument), meshes_.size(),
+        return trimkit::read_instances(trimkit::view_instances(index_argument, matrices_argument).arrays,
+                                       meshes_.size(),
                                        /*rigid=*/true);
     }
 
