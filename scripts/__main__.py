@@ -1290,6 +1290,7 @@ def cmd_lint(args) -> None:
     builder.check()
     check_door()
     check_default_ints()
+    api.check_recorded()
     check_model_steps()
     # every planted bug still applies, whichever stage plants it: checked as
     # text here, so a stale one is seen on any machine, not only by its stage
@@ -3164,6 +3165,19 @@ def cmd_wasm(args) -> None:
     run(build.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", test, env={"TRIMKIT_WASM": str(module)})
 
 
+def cmd_site(args) -> None:
+    # the docs site's inputs from the code (scripts/api.py, site): every name's
+    # docs, trimkit.wasm's exports and the examples, beside trimkit.wasm as
+    # `wasm` built it, in docs/src/generated/ for `npm run build` in docs/
+    module = args.root / "docker" / "wasm" / "trimkit.wasm"
+    if not module.is_file():
+        sys.exit(f"{module} is missing: run `uv run scripts wasm` first")
+    generated = ROOT / "docs" / "src" / "generated"
+    api.site(generated, module)
+    shutil.copyfile(module, generated / "trimkit.wasm")
+    print(f"wrote {generated.relative_to(ROOT)}: site.json and trimkit.wasm")
+
+
 def cmd_guest(args) -> None:
     # the sandbox's guest, built when src/sandbox/generated/ isn't what the sources make
     if not builder.guest_current():
@@ -3271,7 +3285,7 @@ def docker_cores(cores: int) -> list[str]:
 # on the host: `check` dispatches stages that each enter the image, `lock`
 # needs only uv, `wheel` and `distro` run their own containers, `image`
 # builds it, and `outdated` only asks the upstreams
-ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro"}
+ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro", "site"}
 SANITIZED = {"asan", "tsan", "fuzz"}
 WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
 # what never reads the guest's C (src/sandbox/generated/), and `update`, which
@@ -3279,6 +3293,7 @@ WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
 # the sources have moved on from it (`guest`)
 WITHOUT_GUEST = {
     "guest",
+    "site",
     "image",
     "lock",
     "outdated",
@@ -3376,6 +3391,7 @@ def main() -> None:
         "fuzz": "every fuzzer, native then Atheris, --seconds each",
         "generate": "regenerate the shaders' SPIR-V, the stubs, the README API summary and golden.json",
         "guest": "build the sandbox's guest as C in src/sandbox/generated/, as every command does first",
+        "site": "the docs site's generated inputs, in docs/src/generated/ (after `wasm`)",
         "wasm": "build trimkit.wasm, the library as one WebAssembly module, and test it beside the extension",
         "patch": "write vendor/patches/ from the //// TRIMKIT PATCH blocks in vendor/",
         "update": "move every upstream and dependency to its newest",

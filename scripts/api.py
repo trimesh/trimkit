@@ -17,14 +17,40 @@ Standard library only.
 """
 
 import ast
+import hashlib
+import json
 import re
 import sys
+from pathlib import Path
 
-from builder import ROOT
+from builder import ROOT, pyproject
 
 STUBS = ROOT / "src" / "trimkit"
+WASM = ROOT / "src" / "wasm.cpp"
+DOCS = ROOT / "docs"
+# the example the docs record, and what they recorded of it (docs/record_ur10.py)
+EXAMPLE = ROOT / "examples" / "ur10.py"
+RECORDED = DOCS / "assets" / "ur10.json"
 README = ROOT / "README.md"
 START, END = "<!-- api:start -->", "<!-- api:end -->"
+
+
+def sections(doc: str) -> dict[str, str]:
+    # a numpydoc docstring's sections by title, the summary under ""
+    parts = re.split(r"^(\w[\w ]*)\n-+\n", doc, flags=re.M)
+    return {"": parts[0], **dict(zip(parts[1::2], parts[2::2], strict=True))}
+
+
+def items(text: str) -> list[dict[str, str]]:
+    # a numpydoc list: `name : type` lines, each over its indented description
+    found: list[dict[str, str]] = []
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            name, _, kind = line.partition(" :")
+            found.append({"name": name.strip(), "type": kind.strip(), "text": ""})
+        elif found and line.strip():
+            found[-1]["text"] = (found[-1]["text"] + " " + line.strip()).strip()
+    return found
 
 
 def returns(doc: str, name: str) -> str:
@@ -32,10 +58,9 @@ def returns(doc: str, name: str) -> str:
     The result names from a numpydoc `Returns` section, as `a, b, c`: every
     documented callable must name what it returns.
     """
-    match = re.search(r"Returns\n-+\n(.*?)(\n\S[^\n]*\n-+\n|\Z)", doc, re.S)
-    if match is None:
+    if "Returns" not in sections(doc):
         raise ValueError(f"{name}: its docstring has no Returns section")
-    names = re.findall(r"^(\w+) :", match[1], re.M)
+    names = [item["name"] for item in items(sections(doc)["Returns"])]
     if not names:
         raise ValueError(f"{name}: its Returns section names nothing")
     return ", ".join(names)
@@ -48,8 +73,7 @@ def check_parameters(function: ast.FunctionDef, doc: str, name: str) -> None:
     """
     arguments = function.args
     expected = [a.arg for a in [*arguments.args, *arguments.kwonlyargs] if a.arg != "self"]
-    match = re.search(r"Parameters\n-+\n(.*?)(\n\S[^\n]*\n-+\n|\Z)", doc, re.S)
-    documented = re.findall(r"^(\w+) :", match[1], re.M) if match else []
+    documented = [item["name"] for item in items(sections(doc).get("Parameters", ""))]
     if documented != expected:
         raise ValueError(f"{name}: its docstring documents {documented} but its signature takes {expected}")
 
@@ -91,35 +115,61 @@ def example(doc: str, name: str) -> str:
 
 def attributes(doc: str) -> dict[str, str]:
     # a numpydoc Attributes section: each name and its description, one line
-    match = re.search(r"Attributes\n-+\n(.*?)(\n\S[^\n]*\n-+\n|\Z)", doc, re.S)
-    found, name = {}, None
-    for line in (match[1] if match else "").splitlines():
-        if line and not line[0].isspace():
-            name = line.split(" :")[0].strip()
-            found[name] = ""
-        elif name:
-            found[name] = (found[name] + " " + line.strip()).strip()
-    return found
+    return {item["name"]: item["text"] for item in items(sections(doc).get("Attributes", ""))}
 
 
 def row(name: str, summary: str, detail: str) -> str:
     return f"| `{name}` | {summary}<br>`{detail}` |"
 
 
-def rows(path, prefix: str) -> list[str]:
-    # one row per callable, method, enum and described name a stub file holds
+def signature(function: ast.FunctionDef) -> list[dict]:
+    # each argument by name, its default as written, and whether it's keyword-only
+    arguments = function.args
+    positional = [a for a in arguments.args if a.arg != "self"]
+    defaults = [None] * (len(positional) - len(arguments.defaults)) + list(arguments.defaults)
+    return [
+        {"name": a.arg, "default": None if d is None else ast.unparse(d), "keyword": keyword}
+        for keyword, pairs in (
+            (False, zip(positional, defaults, strict=True)),
+            (True, zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True)),
+        )
+        for a, d in pairs
+    ]
+
+
+def entry(name: str, kind: str, doc: str, detail: str, function: ast.FunctionDef | None = None) -> dict:
+    # one public name: what the README's row shows (summary, detail), and the
+    # rest of its docstring as the site shows it
+    parts = sections(doc)
+    return {
+        "name": name,
+        "kind": kind,
+        "summary": first_line(doc),
+        "detail": detail,
+        "doc": parts[""].strip(),
+        "signature": signature(function) if function else None,
+        "parameters": items(parts.get("Parameters", "")),
+        "returns": items(parts.get("Returns", "")),
+        "examples": parts.get("Examples", "").strip(),
+    }
+
+
+def entries(path, prefix: str) -> list[dict]:
+    # every callable, method, enum and described name a stub file holds, checked
     tree = ast.parse(path.read_text())
     module = ast.get_docstring(tree) or ""
-    lines = []
+    found = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
             doc = ast.get_docstring(node) or ""
             check_documented(node, node.name, False)
-            lines.append(row(prefix + node.name, first_line(doc), example(doc, node.name)))
+            found.append(entry(prefix + node.name, "function", doc, example(doc, node.name), node))
         elif isinstance(node, ast.ClassDef) and any(ast.unparse(b).endswith("IntEnum") for b in node.bases):
+            doc = ast.get_docstring(node) or ""
             members = [n.targets[0].id for n in node.body if isinstance(n, ast.Assign)]
             members += [n.target.id for n in node.body if isinstance(n, ast.AnnAssign)]
-            lines.append(row(prefix + node.name, first_line(ast.get_docstring(node)), ", ".join(members)))
+            found.append(entry(prefix + node.name, "enum", doc, ", ".join(members)))
+            found[-1]["members"] = [{"name": m, "text": attributes(doc).get(m, "")} for m in members]
         elif isinstance(node, ast.ClassDef):
             doc = ast.get_docstring(node) or ""
             init = next(
@@ -127,25 +177,31 @@ def rows(path, prefix: str) -> list[str]:
             )
             if init:
                 check_documented(init, node.name, True, doc)
-            lines.append(row(prefix + node.name, first_line(doc), example(doc, node.name)))
+            found.append(entry(prefix + node.name, "class", doc, example(doc, node.name), init))
             for method in node.body:
                 if isinstance(method, ast.FunctionDef) and not method.name.startswith("_"):
                     name = f"{node.name}.{method.name}"
                     method_doc = ast.get_docstring(method) or ""
                     check_documented(method, name, False)
-                    lines.append(row(prefix + name, first_line(method_doc), example(method_doc, name)))
+                    kind = (
+                        "property"
+                        if any(ast.unparse(d) == "property" for d in method.decorator_list)
+                        else "method"
+                    )
+                    found.append(entry(prefix + name, kind, method_doc, example(method_doc, name), method))
     # names that are no callable, which the module's Attributes section describes:
     # all but the submodule and the classes already above
     classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
     for name, text in attributes(module).items():
         if name != "exchange" and name not in classes:
-            lines.append(row(prefix + name, text, example(module, name)))
-    return lines
+            found.append(entry(prefix + name, "attribute", text, example(module, name)))
+    return found
 
 
 def render() -> str:
     lines = ["| `trimkit.` | what it is |", "|---|---|"]
-    lines += rows(STUBS / "__init__.pyi", "") + rows(STUBS / "exchange.pyi", "exchange.")
+    for found in entries(STUBS / "__init__.pyi", "") + entries(STUBS / "exchange.pyi", "exchange."):
+        lines.append(row(found["name"], found["summary"], found["detail"]))
     return "\n".join(lines) + "\n"
 
 
@@ -170,3 +226,62 @@ def check() -> None:
     text = README.read_text()
     if updated(text) != text:
         sys.exit("README.md's API summary is stale: run `uv run scripts generate`")
+
+
+def wasm_exports() -> dict:
+    """
+    trimkit.wasm's contract and exports as src/wasm.cpp documents them: its
+    header comment, and each export's C signature under the comment above
+    it. An export with no comment fails.
+    """
+    text = WASM.read_text()
+    header = "\n".join(line[3:] for line in text.split("\n#include", 1)[0].splitlines())
+    exports = []
+    for match in re.finditer(r"((?:^//[^\n]*\n)*)^TRIMKIT_WASM_EXPORT\((\w+)\)\s*([^{]*?)\s*\{", text, re.M):
+        comment = [line[3:] for line in match[1].splitlines() if not line.startswith(("// --", "// NOLINT"))]
+        if not comment:
+            raise ValueError(f"src/wasm.cpp: export {match[2]} has no comment above it")
+        exports.append({"name": match[2], "signature": " ".join(match[3].split()), "doc": " ".join(comment)})
+    return {"header": header, "exports": exports}
+
+
+def check_recorded() -> None:
+    # the docs' recording is of the example as it is now: one changed since
+    # is recorded again (`python docs/record_ur10.py`)
+    recorded = json.loads(RECORDED.read_text())["sha256"]
+    if recorded != hashlib.sha256(EXAMPLE.read_bytes()).hexdigest():
+        stale = f"{RECORDED.relative_to(ROOT)} records an older {EXAMPLE.relative_to(ROOT)}"
+        sys.exit(f"{stale}: run docs/record_ur10.py")
+
+
+def site(directory: Path, module: Path) -> None:
+    """
+    Everything the docs site shows of the code, as `directory/site.json`:
+    each module's docstring and entries, trimkit.wasm's exports and size
+    (`module`), and the examples' sources, read as the page shows them.
+    """
+    check_recorded()
+    modules = [
+        {
+            "name": name,
+            "doc": ast.get_docstring(ast.parse(path.read_text())) or "",
+            "entries": entries(path, prefix),
+        }
+        for name, path, prefix in (
+            ("trimkit", STUBS / "__init__.pyi", ""),
+            ("trimkit.exchange", STUBS / "exchange.pyi", "exchange."),
+        )
+    ]
+    sources = {
+        path.name: path.read_text()
+        for path in (EXAMPLE, DOCS / "src" / "ur10" / "demo.ts", DOCS / "src" / "ur10" / "replan.ts")
+    }
+    data = {
+        "version": pyproject()["project"]["version"],
+        "modules": modules,
+        "wasm": wasm_exports(),
+        "wasm_bytes": module.stat().st_size,
+        "sources": sources,
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "site.json").write_text(json.dumps(data, indent=1))

@@ -23,3 +23,8 @@ leak-*
 *.profraw
 # the sandbox's guest as C, built from its sources by `uv run scripts guest`
 src/sandbox/generated/
+# the docs site's dependencies, build products and generated inputs (`uv run scripts site`)
+docs/node_modules/
+docs/dist/
+docs/.parcel-cache/
+docs/src/generated/

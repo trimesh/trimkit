@@ -184,7 +184,7 @@ class PlannableScene:
             robot.collision_scene.geometry[name].convex_hull.copy().apply_transform(matrix)
             for matrix, name in placed
         ]
-        meshes = [*world, *hulls, *tool]
+        self.meshes = meshes = [*world, *hulls, *tool]
         self.mesh_count = len(meshes)
         self.scene = trimkit.CollisionScene([(mesh.vertices, mesh.faces) for mesh in meshes], convex=True)
         # the link carrying each mesh (obstacles ride the base, which never
@@ -334,11 +334,26 @@ class PlannableScene:
         return Plan(path, target, checked, rounds, evaluations, time.perf_counter() - tic)
 
 
-if __name__ == "__main__":
+def ur10_scene() -> tuple[URDF, list[Trimesh], list[Trimesh], np.ndarray, np.ndarray]:
+    """
+    The scene this example plans in: a UR10e, a cubby on a stand with a
+    block inside it, a gripper, and where the arm starts and ends.
+
+    Returns
+    -------
+    robot : URDF
+      The UR10e, with its collision meshes.
+    cubby : list of Trimesh
+      Boxes in the base frame, its walls thicker than any overlap: the
+      last is the block.
+    gripper : list of Trimesh
+      The Robotiq 2F-85 wide open, as convex hulls in the frame of `tool0`.
+    start, goal : (6,) float64
+      Joint angles: swung off to one side, and the fingers around the block.
+    """
     robot = load_robot_description(
         "ur10e_description", build_collision_scene_graph=True, load_collision_meshes=True
     )
-    # a cubby on a stand, its walls thicker than any overlap, and the block inside it
     cubby = [
         box(bounds=bounds)
         for bounds in [
@@ -350,17 +365,20 @@ if __name__ == "__main__":
             ((0.79, -0.01, 0.29), (0.85, 0.01, 0.44)),
         ]
     ]
-    # the gripper wide open, mounted on the arm's tool flange
     hand = load_robot_description(
         "robotiq_2f85_description", build_collision_scene_graph=True, load_collision_meshes=True
     )
     gripper = [mesh.convex_hull for mesh in hand.collision_scene.dump()]
-    scene = PlannableScene(robot, cubby, gripper, tool_link="tool0", joint_gap=3)
-
-    # from swung off to one side to the fingers around the block, starting as
-    # a straight joint-space line
     goal = np.array([-0.326207, -1.521732, 2.080108, -0.558376, 1.244589, 0.0])
     start = goal + np.array([1.3, 0, 0, 0, 0, 0])
+    return robot, cubby, gripper, start, goal
+
+
+if __name__ == "__main__":
+    robot, cubby, gripper, start, goal = ur10_scene()
+    scene = PlannableScene(robot, cubby, gripper, tool_link="tool0", joint_gap=3)
+    # from swung off to one side to the fingers around the block, starting as
+    # a straight joint-space line
     waypoint_count = 101
     plan = scene.plan(
         np.linspace(start, goal, 6), clearance=0.025, smoothing=1e-4, waypoint_count=waypoint_count

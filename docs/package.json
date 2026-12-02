@@ -1,0 +1,42 @@
+{
+  "name": "trimkit-docs",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "source": [
+    "src/index.html",
+    "src/api/index.html",
+    "src/ur10/index.html"
+  ],
+  "scripts": {
+    "site": "cd .. && python3 scripts site",
+    "predev": "npm run site",
+    "dev": "parcel --host 0.0.0.0",
+    "prebuild": "npm run site",
+    "build": "parcel build --no-source-maps",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/ur10/replan.test.ts",
+    "format": "prettier --write .",
+    "lint": "prettier --check ."
+  },
+  "browserslist": "defaults",
+  "@parcel/resolver-default": {
+    "packageExports": true
+  },
+  "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource/newsreader": "^5.3.0",
+    "@preact/signals": "^2.11.4",
+    "highlight.js": "^11.12.0",
+    "preact": "^10.29.7",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@parcel/transformer-sass": "^2.16.4",
+    "@types/node": "^24.0.0",
+    "@types/three": "^0.187.0",
+    "parcel": "^2.16.4",
+    "prettier": "^3.10.1",
+    "typescript": "^7.0.2"
+  }
+}

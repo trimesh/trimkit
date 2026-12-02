@@ -1,0 +1,4 @@
+dist
+.parcel-cache
+src/generated
+assets

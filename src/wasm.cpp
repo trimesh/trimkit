@@ -617,6 +617,7 @@ TRIMKIT_WASM_EXPORT(trimkit_alloc) void* trimkit_alloc(std::uint32_t bytes) {
     return rounded < bytes ? nullptr : std::aligned_alloc(ALIGNMENT, rounded);
 }
 
+// memory `trimkit_alloc` gave, back to the module
 TRIMKIT_WASM_EXPORT(trimkit_free) void trimkit_free(void* block) { std::free(block); }
 
 // NOLINTEND(cppcoreguidelines-no-malloc, cppcoreguidelines-owning-memory)

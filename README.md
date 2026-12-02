@@ -362,12 +362,16 @@ The same script times the same assembly as a `CollisionScene`. One call checks e
 
 ### Example: a robot arm planner
 
-`examples/ur10.py`: a UR10e robot arm with a box gripper reaches into a cubby for a block. The planner is one function. It places the arm at every waypoint of a path, makes one `CollisionScene.distances` call for all of them, and hands the result to `scipy.optimize.minimize`. The gradient comes from the normals and closest points that `distances` returns.
+`examples/ur10.py`: a UR10e robot arm with a Robotiq gripper reaches into a cubby for a block. The planner is one function. It places the arm at every waypoint of a path, makes one `CollisionScene.collides` call for all of them, and hands the result to `scipy.optimize.minimize`. The gradient comes from the normals and closest points that `collides` returns.
+
+![The UR10e reaching into the cubby for the block](https://raw.githubusercontent.com/trimesh/trimkit/main/docs/assets/ur10.webp)
 
 ```
 planned in 31 ms: 27 L-BFGS-B evaluations of 14,342 pairs each, aiming for 27.5 mm over 1 round
 then twenty times as many waypoints checked clear
 ```
+
+The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/trimesh/tree/feat/pyg) branch: one `Animation` keying each link at every waypoint, then `scene.export("ur10.glb")` and `scene.render("ur10.webp")` (`docs/record_ur10.py`). The same planner also runs in the browser on trimkit.wasm, where you can drag the block and watch the arm plan again: [trimesh.github.io/trimkit/ur10](https://trimesh.github.io/trimkit/ur10/).
 
 ### Installed size
 

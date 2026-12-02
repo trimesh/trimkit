@@ -160,6 +160,16 @@ def test_the_module_imports_only_wasip1_and_fits_its_budget():
     assert MODULE.stat().st_size <= MODULE_BYTES, f"trimkit.wasm is {MODULE.stat().st_size:,} bytes"
 
 
+def test_the_exports_are_the_ones_wasm_cpp_documents():
+    # the docs site lists src/wasm.cpp's exports from its comments (scripts/api.py,
+    # wasm_exports): every one the module has, and nothing it doesn't
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import api  # noqa: PLC0415
+
+    exported = {e.name for e in TrimkitWasm().module.exports} - {"memory", "_initialize"}
+    assert exported == {e["name"] for e in api.wasm_exports()["exports"]}
+
+
 def test_version_is_the_extensions(wasm):
     (text,) = wasm.call("trimkit_version")
     assert text.tobytes().decode() == trimkit.__version__
@@ -287,7 +297,7 @@ def fuzzed() -> TrimkitWasm:
     return TrimkitWasm()
 
 
-@settings(max_examples=500, deadline=None, database=None)
+@settings(max_examples=500, deadline=None, database=None, derandomize=True)
 @given(
     data=st.integers(0, 2**32 - 1),
     length=st.integers(0, 2**32 - 1),
