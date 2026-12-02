@@ -427,12 +427,17 @@ inline BoxQueryLayout box_query_layout(const std::size_t* extents, std::size_t n
     const std::size_t last = ndim == 0 ? 0 : extents[ndim - 1];
     BoxQueryLayout layout;
     // with none given, the batch's own: corners end in d and flat rows in 2d
-    const std::size_t d = dimension != 0 ? dimension : ndim == 3 ? last : last / 2;
+    std::size_t d = dimension;
+    if (d == 0) {
+        d = ndim == 3 ? last : last / 2;
+    }
     layout.dimension = d;
     layout.one = dimension != 0 && ((ndim == 1 && last == 2 * d) || (ndim == 2 && extents[0] == 2 && last == d));
     const bool many = (ndim == 2 && last == 2 * d) || (ndim == 3 && extents[1] == 2 && last == d);
     layout.valid = (d == 2 || d == 3) && (layout.one || many);
-    layout.count = !layout.valid ? 0 : layout.one ? 1 : extents[0];
+    if (layout.valid) {
+        layout.count = layout.one ? 1 : extents[0];
+    }
     return layout;
 }
 
