@@ -49,6 +49,9 @@ lint = ["ruff", "zizmor"]
 fuzz = ["atheris"]
 # the wheel builder for `uv run scripts wheel`, locally and in CI
 wheel = ["cibuildwheel>=4.3,<5"]
+# a WebAssembly host, for `uv run scripts wasm` to call trimkit.wasm beside the
+# extension: in the dev venv alone, never a wheel's tests
+wasm = ["wasmtime"]
 
 [tool.uv]
 # `uv run scripts ...` only needs an interpreter: never build the package for it
@@ -155,6 +158,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # magic numbers, lazy imports and long functions in tests, benchmarks and scripts
 "check/tests/*" = ["PLR2004", "PLC0415", "PLR0913"]
+"check/wasm/*" = ["PLR2004", "PLR0913", "PLR0917"] # and a hypothesis test takes each drawn value
 "check/tests/test_threads.py" = ["F821"] # `del scene` after the closures that use it
 "check/tests/svg_reference.py" = ["PLR2004", "B023", "PLR0912", "PLR0915"] # closures run within their iteration
 "check/bench/*" = ["PLR2004", "PLC0415", "PLR0912", "PLR0913", "PLR0915", "S607"] # `git` and `uv` from PATH

@@ -1,0 +1,22 @@
+kind: fix
+
+upstream: not for xatlas (whose last code change was in 2022).
+
+xatlas calls realloc, free, abort and qsort without including <stdlib.h>,
+which declares them: every native C++ library it was built with reaches it
+through another header, and wasi-sdk's libc++ (`uv run scripts wasm`, for
+trimkit.wasm) doesn't, so there it didn't compile. Now it includes it.
+Covered by: `uv run scripts wasm`, which compiles it.
+
+--- a/source/xatlas/xatlas.cpp
++++ b/source/xatlas/xatlas.cpp
+@@ -51,6 +51,9 @@
+ #define __STDC_LIMIT_MACROS
+ #include <stdint.h>
+ #include <stdio.h>
++//// TRIMKIT PATCH: fix.stdlib-include
++#include <stdlib.h>
++//// TRIMKIT END PATCH
+ #include <string.h>
+ 
+ #ifndef XA_DEBUG

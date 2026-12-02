@@ -157,7 +157,7 @@ VHACD_DISABLE_THREADING = "its fan-outs run on the extension's one pool through 
 repo = "jpcy/xatlas"
 ref = "master"
 commit = "f700c7790aaa030e794b52ba7791a05c085faf0c"
-tree_sha256 = "4bb54acf24e166b862c9274dfc766a2de8b5fcfbf4e2b9083e062db8309954aa"
+tree_sha256 = "4e58b236a669ce37b1c6e8c02e0e6d5f8c1646e3edc5efc704b5ab3571ac3f9b"
 spdx = "MIT"
 # upstream ships no LICENSE file: the MIT text is the leading comment of the source
 license_from = "source/xatlas/xatlas.cpp"
@@ -169,6 +169,7 @@ no_sanitize = { function = "OpenNL calls destructors through a mismatched functi
 [upstream.xatlas.patches]
 "xatlas-grow-then-size.patch" = "967b983b72f965f10986d72964cb194e44478ed00567c6aca3a2b18f11eda313"
 "xatlas-one-pool.patch" = "83568d5447d6f68b5529575bd6315e3603c91017269932f53b6e4297c8477c20"
+"xatlas-stdlib-include.patch" = "718e96fb47fa6f3ba8f0496363b72a570f43b552f47c87abc57ccc15ab7b30d8"
 
 [upstream.fast_float]
 repo = "fastfloat/fast_float"

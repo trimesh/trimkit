@@ -517,7 +517,7 @@ public:
         }
         // the default instances, each mesh once where it is, placed now
         trimkit::Instances instances =
-            trimkit::read_instances(trimkit::InstanceViews{}, scene_.size(), /*rigid=*/false);
+            trimkit::read_instances(trimkit::InstanceArrays{}, scene_.size(), /*rigid=*/false);
         const trimkit::GilReleased release;
         last_ = scene_.place(std::move(instances));
     }
@@ -527,7 +527,7 @@ public:
     Boxes boxes(const trimkit::InstanceMatrices& matrices_argument,
                 const trimkit::InstanceIndex& index_argument) const {
         trimkit::Instances instances = trimkit::read_instances(
-            trimkit::view_instances(index_argument, matrices_argument), scene_.size(), /*rigid=*/false);
+            trimkit::view_instances(index_argument, matrices_argument).arrays, scene_.size(), /*rigid=*/false);
         std::vector<double> boxes;
         {
             const trimkit::GilReleased release;
@@ -606,10 +606,10 @@ private:
             const nb::ft_lock_guard guard(last_lock_);
             last = last_;
         }
-        if (trimkit::same_instances(views, trimkit::RayMeshes::placed_from(*last))) {
+        if (trimkit::same_instances(views.arrays, trimkit::RayMeshes::placed_from(*last))) {
             return last;
         }
-        trimkit::Instances instances = trimkit::read_instances(views, scene_.size(), /*rigid=*/false);
+        trimkit::Instances instances = trimkit::read_instances(views.arrays, scene_.size(), /*rigid=*/false);
         std::shared_ptr<const trimkit::RayTopLevel> built;
         {
             const trimkit::GilReleased release;
@@ -1330,6 +1330,8 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
     std::vector<trimkit::DracoAttributeInput> inputs(arrays.size());
     // only the glTF types: an encode refuses what an accessor can't be
     const nb::dlpack::dtype* gltf_end = std::begin(COMPONENT_DTYPES) + trimkit::DRACO_GLTF_COMPONENTS;
+    // the vertices: the first attribute's rows, which every one must have
+    std::size_t count = 0;
     for (std::size_t i = 0; i < arrays.size(); i++) {
         const std::string name = "attributes[" + std::to_string(i) + "]";
         arrays[i] = trimkit::read_any(attributes[i], name);
@@ -1339,33 +1341,16 @@ nb::bytes draco_encode(const trimkit::Array<std::int64_t, -1, 3>& faces_argument
         }
         inputs[i].data = arrays[i].data();
         inputs[i].component = static_cast<trimkit::DracoComponent>(type - std::begin(COMPONENT_DTYPES));
-        inputs[i].components = arrays[i].ndim() == 2 ? arrays[i].shape(1) : 1;
-        if (arrays[i].ndim() < 1 || arrays[i].ndim() > 2 || inputs[i].components < 1 || inputs[i].components > 16 ||
-            arrays[i].shape(0) != arrays[0].shape(0)) {
-            trimkit::refuse(name + " must be (n,) or (n, c<=16) like the rest");
-        }
+        const std::size_t ndim = arrays[i].ndim();
+        const std::size_t rows = ndim >= 1 ? arrays[i].shape(0) : 0;
+        count = i == 0 ? rows : count;
+        inputs[i].components = trimkit::draco_components(i, ndim, rows, ndim == 2 ? arrays[i].shape(1) : 1, count);
     }
-    if (arrays.empty()) {
-        trimkit::refuse("at least one attribute is required");
-    }
-    const std::size_t count = arrays[0].shape(0);
-    if (count == 0) {
-        trimkit::refuse("draco can't encode a primitive without vertices");
-    }
+    trimkit::check_draco_attributes(inputs, count);
     const std::vector<std::uint32_t> triangles = trimkit::read_indices<std::uint32_t>(faces_argument, "faces", count);
-    if (kind_numbers.shape(0) != inputs.size()) {
-        trimkit::refuse("kinds must have one entry per attribute");
-    }
-    for (std::size_t i = 0; i < inputs.size(); i++) {
-        if (!trimkit::indexes(kind_numbers.data()[i], trimkit::DRACO_KINDS)) {
-            trimkit::refuse("kinds[" + std::to_string(i) + "] is not a DracoKind");
-        }
-        inputs[i].kind = static_cast<std::uint8_t>(kind_numbers.data()[i]);
-    }
-    if (bits_argument && (*bits_argument < 0 || *bits_argument > trimkit::DRACO_MOST_QUANTIZATION_BITS)) {
-        trimkit::refuse("quantization_bits must be from 0, lossless, to " +
-                        std::to_string(trimkit::DRACO_MOST_QUANTIZATION_BITS));
-    }
+    trimkit::check_draco_kinds(
+        &inputs, kind_numbers.data(), kind_numbers.shape(0),
+        bits_argument ? std::optional<std::int64_t>{std::int64_t{*bits_argument}} : std::nullopt);
     std::vector<char> encoded;
     std::string refusal;
     {
@@ -1870,7 +1855,8 @@ private:
     // None, for one instance per mesh and the identity
     trimkit::Instances rigid_instances(const trimkit::InstanceMatrices& matrices_argument,
                                        const trimkit::InstanceIndex& index_argument) const {
-        return trimkit::read_instances(trimkit::view_instances(index_argument, matrices_argument), meshes_.size(),
+        return trimkit::read_instances(trimkit::view_instances(index_argument, matrices_argument).arrays,
+                                       meshes_.size(),
                                        /*rigid=*/true);
     }
 

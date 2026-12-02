@@ -17,10 +17,16 @@
 //             than a C++ exception (GenMC runs none), and idle workers exit at
 //             once, so every thread of a checked execution ends and a caller
 //             that would wait forever shows as one that never finishes
+//   wasm      __wasm__: src/wasm.hpp, in place of all of this file, for
+//             trimkit.wasm (src/wasm.cpp): one thread, no OS
 //
 // Nothing here knows about jobs, slots or Python; gil.hpp and the Vulkan code
 // use the fork hooks too.
 #pragma once
+
+#if defined(__wasm__)
+#include "wasm.hpp"
+#else
 
 #include <atomic>
 #include <cstddef>
@@ -514,3 +520,5 @@ Failure run_catching(const Run& run, [[maybe_unused]] const Ending& ending) {  /
 #endif
 
 }  // namespace trimkit::platform
+
+#endif  // __wasm__

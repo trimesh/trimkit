@@ -285,6 +285,44 @@ Three things have held on every machine measured:
 - "Every crossing" queries need big batches to win. The card works through one ray's crossings in order, so a small batch of long rays is slower on the card than on the CPU, and a large batch is faster.
 - The answers match. The bench checks the card's answers against the CPU's before it times anything.
 
+### WebAssembly
+
+`uv run scripts wasm` builds the same library as one WebAssembly module, `trimkit.wasm` (about 2.2 MB), for programs with no Python: a web page, or a program that embeds a WebAssembly runtime such as wasmtime. It writes the module to `build/docker/wasm/` and then tests it.
+
+A host calls it with plain numbers and memory addresses. Each array argument is its bytes plus a 28-byte descriptor (`WasmArrayDescriptor`) that gives the dtype and shape, the same facts numpy keeps for an array. The host writes both into the module's memory, then calls a function. The comment at the top of `src/wasm.cpp` is the full contract. In short:
+
+| step | call |
+|---|---|
+| get memory for an argument | `trimkit_alloc(bytes)`, later `trimkit_free(address)` |
+| run an operation | `trimkit_triangulate(...)`, `trimkit_ray_scene_intersect(...)` and the rest: one per Python function or method |
+| read the answer | the call returns how many arrays it answered with, and `trimkit_reply()` is the address of their descriptors |
+| read an error | the call returns a negative number, and the reply is one array holding the reason as text |
+| free an object | scenes and trees are numbered handles: `trimkit_drop(handle)` |
+
+The arguments are checked exactly as the Python module checks them, by the same code, and errors name them the same way. Some things are different:
+
+| in the Python module | in trimkit.wasm |
+|---|---|
+| an array of a close dtype is converted, with a warning | it must be exactly the documented dtype |
+| a call uses every core | a call uses one thread |
+| `use_gpu=True` can trace on a GPU | there is no GPU, so the CPU always answers |
+| draco runs in its own sandbox | draco runs directly, since the whole module is already a sandbox to its host. Decode untrusted files in an instance of their own |
+| compression functions take lists | each call takes one buffer |
+
+Most answers are the same bytes as the Python module's. The tests (`check/wasm/test_wasm.py`) call every function both ways and compare, and the ray and box answers must also match `golden.json`. There are two exceptions. `parametrize` works in 32-bit floats, so its texture coordinates can differ in the last bit. `decompose` can pick a different hull where two are equally good, because that choice follows the C++ standard library. The module uses libc++, the same library as macOS, and the Linux wheels use libstdc++.
+
+The host must support WebAssembly's exception handling, which carries errors out of the library. It has been tested in wasmtime 51 (with exceptions turned on) and in Node 24. The module imports eleven small WASI functions, such as the clock. A host can give it stubs that do nothing.
+
+Speed, on one thread of an i9-14900K, against the Python module held to one thread too (`trimkit._schedule(-1)`), on 2026-12-01. The module's times include copying the arguments in and the answers out through wasmtime.
+
+| operation | Python ms | trimkit.wasm ms | ratio |
+|---|---|---|---|
+| build a RayScene of 76,800 faces | 17.3 | 49.2 | 2.8x |
+| 1M rays, nearest hit | 108.1 | 143.2 | 1.3x |
+| 1M rays, any hit | 91.9 | 127.6 | 1.4x |
+| triangulate a 100,000-sided polygon | 176.5 | 170.6 | 1.0x |
+| simplify 76,800 faces to 1% | 10.0 | 11.3 | 1.1x |
+
 ## Benchmarks
 
 Ray timings on the GPU and the CPU are in the GPU section above. The rest are here.

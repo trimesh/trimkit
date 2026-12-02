@@ -61,6 +61,7 @@ jobs:
           - { stage: lint, arguments: "" }
           - { stage: static, arguments: "" }
           - { stage: test, arguments: "--cores 4" } # with every planted bug, which 4 cores show
+          - { stage: wasm, arguments: "" }
           - { stage: asan, arguments: "" }
           - { stage: tsan, arguments: "" }
           - { stage: fuzz, arguments: "--seconds 600" }

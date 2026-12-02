@@ -147,7 +147,7 @@ class Build:
         run(tool("uv"), "venv", "-q", "--allow-existing", "--python", python, self.venv)
         # every dependency, the build requirements included, by hash from the
         # lock, then the package built without isolation against exactly those
-        requirements = export(self.dir / "requirements.txt", "build", "test", "audit")
+        requirements = export(self.dir / "requirements.txt", "build", "test", "audit", "wasm")
         run(tool("uv"), "pip", "sync", "-q", "--python", self.python, "--require-hashes", requirements)
         # the tracked files alone, so no loose file is ever compiled
         source = source or builder.export_tracked(self.source)
@@ -1111,11 +1111,13 @@ def check_default_ints() -> None:
 
 
 def check_door() -> None:
-    # every C++ file of ours but the door itself, the allocation door, whose
-    # malloc is every allocation's, and the sandbox's guest, whose malloc is its
-    # own memory's, which the door gives it (src/sandbox/sandbox.cpp)
+    # every C++ file of ours but the doors themselves (numpy.hpp, and
+    # trimkit.wasm's, whose host writes arrays into memory it allocates), the
+    # allocation door, whose malloc is every allocation's, and the sandbox's
+    # guest, whose malloc is its own memory's, which the door gives it
+    # (src/sandbox/sandbox.cpp)
     every = [p for p in builder.tracked_under(ROOT / "src") if p.suffix in (".cpp", ".hpp")]
-    sources = [p for p in every if p.name not in ("numpy.hpp", "allocator.cpp", "guest.cpp")]
+    sources = [p for p in every if p.name not in ("numpy.hpp", "wasm.cpp", "allocator.cpp", "guest.cpp")]
     found = [
         f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
         for path in sources
@@ -1169,6 +1171,21 @@ def check_door() -> None:
     ]
     if found:
         sys.exit("src/platform.hpp is only for parallel.hpp and Vulkan:\n  " + "\n  ".join(found))
+    # WebAssembly is one more platform: platform.hpp is src/wasm.hpp there, and
+    # nothing else of ours but trimkit.wasm's door and the sandbox's guest,
+    # each built for it alone, asks which it is built for
+    wasm_aware = ("platform.hpp", "wasm.hpp", "wasm.cpp", "draco.hpp", "guest.cpp")
+    found = [
+        f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
+        for path in every
+        for number, line in enumerate(path.read_text().splitlines(), 1)
+        if ("__wasm__" in line and path.name not in wasm_aware)
+        or (re.search(r'#\s*include\s*"[./]*wasm\.hpp"', line) and path.name != "platform.hpp")
+    ]
+    if found:
+        sys.exit(
+            "WebAssembly is src/platform.hpp's to tell apart, through src/wasm.hpp:\n  " + "\n  ".join(found)
+        )
     # and the pool is the only thread, mutex or wait there is: nothing of ours
     # starts or blocks on anything else
     found = [
@@ -2326,7 +2343,7 @@ CODE_MUTANTS = {
                 "violations += index >= static_cast<std::int64_t>(vertex_count) ? 1U : 0U;",
             ),
         ),
-        "src/numpy.hpp",
+        "src/trimkit.hpp",
     ),
     # faces narrowed to the library's index before they are compared: 2**32 is read as vertex 0
     "faces_narrowed_before_compared": PlantedBug(
@@ -2337,7 +2354,7 @@ CODE_MUTANTS = {
                 "violations += static_cast<Index>(index) >= vertex_count ? 1U : 0U;",
             ),
         ),
-        "src/numpy.hpp",
+        "src/trimkit.hpp",
     ),
     # any dtype numpy can cast at all is converted: float64 faces are truncated, not refused
     "converts_unsafe_casts": PlantedBug(
@@ -2388,7 +2405,7 @@ CODE_MUTANTS = {
                 "!indexes(instances.index[i], mesh_count + 1)",
             ),
         ),
-        "src/numpy.hpp",
+        "src/trimkit.hpp",
     ),
     # a pair naming one instance twice is measured against itself, not refused
     "pair_of_one_instance_allowed": PlantedBug(
@@ -3110,6 +3127,43 @@ def guest(root: Path = ROOT) -> None:
             os.replace(written, generated / name)
 
 
+def cmd_wasm(args) -> None:
+    # trimkit.wasm (builder.WASM_COMPILE): every part and src/wasm.cpp compiled
+    # by the image's wasi-sdk into one module, under --root's wasm/
+    clang = WASI_SDK / "bin" / "clang++"
+    if not clang.exists():
+        sys.exit(f"{clang} is missing: trimkit.wasm is built in the image (scripts/docker/Dockerfile)")
+    upstreams = builder.wasm_upstreams()
+    headers = [w for u in upstreams for d in u.include for w in ("-isystem", str(ROOT / d))]
+    headers += [f"-D{name}" for u in upstreams for name in u.defines]
+    vendored = [s for u in upstreams for s in u.compiled]
+    ours = builder.wasm_sources()
+    warned = [*builder.WARNINGS.compile, *builder.STRICT.compile]
+    version = f'-DTRIMKIT_VERSION="{builder.pyproject()["project"]["version"]}"'
+    out = args.root / "wasm"
+    objects_directory = out / "objects"
+    objects_directory.mkdir(parents=True, exist_ok=True)
+
+    def compile_one(job: tuple[int, Path]) -> Path:
+        index, source = job
+        compiled = objects_directory / f"{index:04d}-{source.stem}.o"
+        quiet = ["-w"] if source in vendored else [*warned, version]
+        run(clang, *builder.WASM_COMPILE, *quiet, *headers, "-c", source, "-o", compiled, capture=True)
+        return compiled
+
+    with concurrent.futures.ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        objects = list(pool.map(compile_one, enumerate([*vendored, *ours])))
+    module = out / "trimkit.wasm"
+    partial = out / "trimkit.wasm.partial"
+    run(clang, *objects, *builder.WASM_LINK, "-o", partial, capture=True)
+    os.replace(partial, module)
+    print(f"{module}: {module.stat().st_size:,} bytes")
+    # and called through wasmtime beside the extension it is held to
+    build = dev(args.root)
+    test = CHECK / "wasm" / "test_wasm.py"
+    run(build.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", test, env={"TRIMKIT_WASM": str(module)})
+
+
 def cmd_guest(args) -> None:
     # the sandbox's guest, built when src/sandbox/generated/ isn't what the sources make
     if not builder.guest_current():
@@ -3133,7 +3187,7 @@ def cmd_generate(args) -> None:
 # the gate, which should take minutes after a small change: the distribution
 # packages (`distro --run`, two more builds and suites) are checked when the
 # packaging changes, and the sdist's own build (`sdist`) in release CI
-STAGES = ["lint", "test", "static", "asan", "tsan", "fuzz", "bench", "genmc", "model"]
+STAGES = ["lint", "test", "wasm", "static", "asan", "tsan", "fuzz", "bench", "genmc", "model"]
 
 
 def cmd_check(args) -> None:
@@ -3223,7 +3277,17 @@ WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
 # what never reads the guest's C (src/sandbox/generated/), and `update`, which
 # builds it once it has vendored: every other command has it built first when
 # the sources have moved on from it (`guest`)
-WITHOUT_GUEST = {"guest", "image", "lock", "outdated", "update", "format", "clang_format", "ruff", "actions"}
+WITHOUT_GUEST = {
+    "guest",
+    "image",
+    "lock",
+    "outdated",
+    "update",
+    "format",
+    "clang_format",
+    "ruff",
+    "actions",
+}
 
 
 def cmd_image(args) -> None:
@@ -3301,7 +3365,7 @@ def main() -> None:
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     # only the documented commands show in the usage and help
     documented = {
-        "check": "the gate: lint, test, static, ASan, TSan, fuzz, bench --quick, genmc and model",
+        "check": "the gate: lint, test, wasm, static, ASan, TSan, fuzz, bench --quick, genmc and model",
         "lint": "the fast deterministic checks, nothing compiled",
         "test": "the strict build and the tests in 2 GB, on the last 2 cores (--cores N or all)",
         "static": "the checks that need a build: clang-tidy, a 32-bit compile, the sdist, stubs, wheel audit",
@@ -3312,6 +3376,7 @@ def main() -> None:
         "fuzz": "every fuzzer, native then Atheris, --seconds each",
         "generate": "regenerate the shaders' SPIR-V, the stubs, the README API summary and golden.json",
         "guest": "build the sandbox's guest as C in src/sandbox/generated/, as every command does first",
+        "wasm": "build trimkit.wasm, the library as one WebAssembly module, and test it beside the extension",
         "patch": "write vendor/patches/ from the //// TRIMKIT PATCH blocks in vendor/",
         "update": "move every upstream and dependency to its newest",
         "format": "format our C++ with the pinned clang-format",

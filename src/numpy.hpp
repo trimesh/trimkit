@@ -460,11 +460,8 @@ inline Voxels read_voxels(const VoxelsArgument& argument, const std::string& nam
     return voxels;
 }
 
-// A boxes argument. With the boxes' `dimension` it is queries: one, (2d,)
-// flat as (min..., max...) or (2, d) as two corners, or many, (q, 2d) or
-// (q, 2, d), told apart by the last extent as 2d is never d. With 0 it is a
-// tree's own boxes, many only, and the last extent says the dimension the
-// same way: 2 or 3. Read as `read` takes any array: its shape checked first,
+// A boxes argument, in a shape `box_query_layout` takes (trimkit.hpp), for
+// boxes of `dimension`, or 0 for a tree's own. Read as `read` takes any array: its shape checked first,
 // in place when exactly float64, else one copy, converted with the warning
 // when its dtype isn't, and its values checked. Any other shape is the wrong
 // type, as every argument's is
@@ -477,19 +474,12 @@ inline BoxQueries read_box_queries(nb::handle object, std::size_t dimension, con
             extents.push_back(nb::cast<std::size_t>(extent));
         }
     }
-    const std::size_t last = extents.empty() ? 0 : extents.back();
-    // with none given, the batch's own: corners end in d and flat rows in 2d
-    std::size_t d = dimension;
-    if (d == 0) {
-        d = extents.size() == 3 ? last : last / 2;
-    }
+    const BoxQueryLayout layout = box_query_layout(extents, dimension);
     BoxQueries queries;
-    queries.dimension = d;
-    queries.one = dimension != 0 &&
-                  ((extents.size() == 1 && last == 2 * d) || (extents.size() == 2 && extents[0] == 2 && last == d));
-    const bool many = (extents.size() == 2 && last == 2 * d) || (extents.size() == 3 && extents[1] == 2 && last == d);
+    queries.dimension = layout.dimension;
+    queries.one = layout.one;
     bool taken = false;
-    if ((d == 2 || d == 3) && (queries.one || many)) {
+    if (layout.valid) {
         taken = detail::any_readable(object, &queries.held) && queries.held.dtype() == nb::dtype<double>();
         if (!taken) {
             const nb::object copy = detail::relaid(object, seen, "float64", name);
@@ -497,17 +487,12 @@ inline BoxQueries read_box_queries(nb::handle object, std::size_t dimension, con
                     queries.held.dtype() == nb::dtype<double>();
         }
     }
-    if (!taken && dimension == 0) {
-        type_error(name + " must be float64 of shape (*, 4), (*, 6), (*, 2, 2) or (*, 2, 3), not " + describe(object));
-    }
     if (!taken) {
-        type_error(name + " must be float64 of shape (" + std::to_string(2 * d) + ",) or (2, " + std::to_string(d) +
-                   ") for one query, or (*, " + std::to_string(2 * d) + ") or (*, 2, " + std::to_string(d) +
-                   ") for many, not " + describe(object));
+        type_error(name + " must be " + box_query_shapes(dimension) + ", not " + describe(object));
     }
     queries.data = static_cast<const double*>(queries.held.data());
-    queries.count = queries.one ? 1 : extents[0];
-    check_values(queries.data, 2 * d * queries.count, COORDINATE_LIMIT, name);
+    queries.count = layout.count;
+    check_values(queries.data, 2 * layout.dimension * queries.count, COORDINATE_LIMIT, name);
     return queries;
 }
 
@@ -528,41 +513,14 @@ const std::uint8_t* mask_bytes(const In<bool, Shape...>& mask) {
 }
 
 // (m, 3) int64 faces as the index type a vendored library uses, every index
-// checked against `vertex_count` and, for uint32, the mesh against its range
+// checked against `vertex_count` (trimkit.hpp, read_indices) as it is copied,
+// with the GIL released
 template <typename Index>
 std::vector<Index> read_indices(const Array<std::int64_t, -1, 3>& argument, const std::string& name,
                                 std::size_t vertex_count) {
     const In<std::int64_t, -1, 3> faces = detail::view<std::int64_t, -1, 3>(argument.object, name);
-    if constexpr (sizeof(Index) < sizeof(std::size_t)) {
-        if (vertex_count >= std::numeric_limits<Index>::max() ||
-            faces.shape(0) >= std::numeric_limits<Index>::max() / 3) {
-            refuse("this mesh is too large to index with uint32");
-        }
-    }
-    const std::int64_t* values = faces.data();
-    std::vector<Index> indices(3 * faces.shape(0));
-    // one branchless pass, which vectorizes: copy every index and count those
-    // out of range (a negative index wraps to a huge unsigned one)
-    std::size_t violations = 0;
-    {
-        const GilReleased release;
-        for (std::size_t i = 0; i < indices.size(); i++) {
-            // read once: what is checked is what is kept
-            const std::int64_t index = values[i];
-            violations += static_cast<std::uint64_t>(index) >= vertex_count ? 1U : 0U;
-            indices[i] = static_cast<Index>(index);
-        }
-    }
-    if (violations != 0) {
-        // the rare refusal pays for finding the row to name, in the array as
-        // it is now: the last row, if someone has changed it since
-        std::size_t bad = 0;
-        while (bad + 1 < indices.size() && static_cast<std::uint64_t>(values[bad]) < vertex_count) {
-            bad++;
-        }
-        refuse(name + " index a vertex out of range at row " + std::to_string(bad / 3));
-    }
-    return indices;
+    const GilReleased release;
+    return read_indices<Index>(faces.data(), faces.shape(0), vertex_count, name);
 }
 
 // A mesh argument: a `(vertices, faces)` pair, shown in signatures as
@@ -717,85 +675,30 @@ using InstanceMatrices = Array<double, -1, 4, 4>;
 using InstanceIndex = Array<std::int64_t, -1>;
 
 // The arrays a query names its instances by, viewed once: their dtype, shape
-// and layout as `read` checks them, their values not yet looked at. An array
-// not given is None
+// and layout as `read` checks them, their values not yet looked at, held so
+// `arrays` (trimkit.hpp, read_instances) stays valid. An array not given is
+// None
 struct InstanceViews {
     In<std::int64_t, -1> index;
     In<double, -1, 4, 4> matrices;
-    bool given_index = false;
-    bool given_matrices = false;
+    InstanceArrays arrays;
 };
 
 inline InstanceViews view_instances(const InstanceIndex& index_argument, const InstanceMatrices& matrices_argument) {
     InstanceViews views;
-    views.given_index = !index_argument.is_none();
-    views.given_matrices = !matrices_argument.is_none();
-    if (views.given_index) {
+    if (!index_argument.is_none()) {
         views.index = view(index_argument, "instance_index");
+        views.arrays.given_index = true;
+        views.arrays.index = views.index.data();
+        views.arrays.index_rows = views.index.shape(0);
     }
-    if (views.given_matrices) {
+    if (!matrices_argument.is_none()) {
         views.matrices = view(matrices_argument, "instance_matrices");
+        views.arrays.given_matrices = true;
+        views.arrays.matrices = views.matrices.data();
+        views.arrays.matrix_rows = views.matrices.shape(0);
     }
     return views;
-}
-
-// whether a query's arrays are exactly the ones `instances` was read from:
-// each None or not, and the same bytes, which were checked when it was read
-inline bool same_instances(const InstanceViews& views, const Instances& instances) {
-    if (views.given_index != instances.given_index || views.given_matrices != instances.given_matrices) {
-        return false;
-    }
-    const bool same_index = !views.given_index || (views.index.size() == instances.index.size() &&
-                                                   std::memcmp(views.index.data(), instances.index.data(),
-                                                               instances.index.size() * sizeof(std::int64_t)) == 0);
-    return same_index && (!views.given_matrices || (views.matrices.size() == instances.matrices.size() &&
-                                                    std::memcmp(views.matrices.data(), instances.matrices.data(),
-                                                                instances.matrices.size() * sizeof(double)) == 0));
-}
-
-// A query's instances read: each array copied once and the copy checked, the
-// one place any of this is checked. Values finite and bounded, one row per
-// instance, meshes in range, a last row of [0, 0, 0, 1], and for a scene
-// that takes only rigid transforms (`rigid`), a rotation. A scene whose
-// transforms need only be invertible checks that where it inverts them
-inline Instances read_instances(const InstanceViews& views, std::size_t mesh_count, bool rigid) {
-    Instances instances;
-    instances.given_index = views.given_index;
-    instances.given_matrices = views.given_matrices;
-    instances.count = mesh_count;
-    if (views.given_index) {
-        instances.index.assign(views.index.data(), views.index.data() + views.index.shape(0));
-        instances.count = instances.index.size();
-    }
-    if (views.given_matrices) {
-        const std::size_t rows = views.matrices.shape(0);
-        instances.matrices.resize(16 * rows);
-        if (count_beyond(views.matrices.data(), 16 * rows, COORDINATE_LIMIT, instances.matrices.data()) != 0) {
-            refuse(std::string("instance_matrices must be finite and within ") + COORDINATE_LIMIT_TEXT);
-        }
-        if (views.given_index && rows != instances.count) {
-            refuse("instance_index and instance_matrices must have one row per instance");
-        }
-        instances.count = rows;
-    }
-    if (!views.given_index && instances.count != mesh_count) {
-        refuse("without instance_index there is one instance per mesh");
-    }
-    for (std::size_t i = 0; i < instances.count; i++) {
-        if (views.given_index && !indexes(instances.index[i], mesh_count)) {
-            refuse("instance_index names a mesh out of range at instance " + std::to_string(i));
-        }
-        const double* m = instances.matrix(i);
-        if (m[12] != 0.0 || m[13] != 0.0 || m[14] != 0.0 || m[15] != 1.0) {
-            refuse("instance_matrices must be affine: the last row of instance " + std::to_string(i) +
-                   " is not [0, 0, 0, 1]");
-        }
-        if (rigid && !is_rigid(m)) {
-            refuse("instance_matrices must be rigid: instance " + std::to_string(i) +
-                   " rotates by a matrix that isn't a rotation");
-        }
-    }
-    return instances;
 }
 
 // An output's shape must be exactly what its buffer holds: checked here, once,
