@@ -208,3 +208,51 @@ export class CollisionScene {
     this.trimkit.call("trimkit_drop", this.handle);
   }
 }
+
+// Python's RayScene: meshes as (vertices, faces), each built into its BVH once
+export class RayScene {
+  readonly trimkit: Trimkit;
+  readonly handle: number;
+
+  constructor(trimkit: Trimkit, meshes: { vertices: Float64Array; faces: BigInt64Array }[]) {
+    this.trimkit = trimkit;
+    const pairs = meshes.flatMap((m) => [
+      array(m.vertices, [m.vertices.length / 3, 3]),
+      array(m.faces, [m.faces.length / 3, 3]),
+    ]);
+    this.handle = trimkit.call("trimkit_ray_scene_new", pairs, meshes.length)[0].data[0] as number;
+  }
+
+  // where rays from `origins` along `directions` cross the instances, nearest first and at most
+  // `maximumHits` a ray (0 for all): each crossing's ray, instance, face and distance. An origin or a
+  // direction of 3 values is every ray's
+  intersect(
+    origins: Float64Array,
+    directions: Float64Array,
+    matrices: Float64Array,
+    index: BigInt64Array,
+    maximumHits = 0,
+  ) {
+    const rows = (v: Float64Array) => array(v, v.length === 3 ? [3] : [v.length / 3, 3]);
+    const answer = this.trimkit.call(
+      "trimkit_ray_scene_intersect",
+      this.handle,
+      rows(origins),
+      rows(directions),
+      array(matrices, [matrices.length / 16, 4, 4]),
+      array(index, [index.length]),
+      maximumHits,
+    );
+    const [rays, instances, faces, distances] = answer.map((a) => a.data);
+    return {
+      rays: rays as BigInt64Array,
+      instances: instances as BigInt64Array,
+      faces: faces as BigInt64Array,
+      distances: distances as Float64Array,
+    };
+  }
+
+  drop() {
+    this.trimkit.call("trimkit_drop", this.handle);
+  }
+}

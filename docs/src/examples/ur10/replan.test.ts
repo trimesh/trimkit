@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Matrix4 } from "three";
-import { Trimkit } from "../trimkit.ts";
+import { Trimkit } from "../../trimkit.ts";
 import { decode } from "./recording.ts";
 import { forward, minimize, planner } from "./replan.ts";
 
-const data = decode(JSON.parse(readFileSync(new URL("../../assets/ur10.json", import.meta.url), "utf8")));
-const trimkit = await Trimkit.load(readFileSync(new URL("../generated/trimkit.wasm", import.meta.url)));
+const data = decode(JSON.parse(readFileSync(new URL("../../../assets/ur10.json", import.meta.url), "utf8")));
+const trimkit = await Trimkit.load(readFileSync(new URL("../../generated/trimkit.wasm", import.meta.url)));
 // every link's pose row-major, as Python writes them
 const rows = (q: ArrayLike<number>) => forward(data, q).flatMap((pose) => pose.clone().transpose().elements);
 

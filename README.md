@@ -371,7 +371,19 @@ planned in 31 ms: 27 L-BFGS-B evaluations of 14,342 pairs each, aiming for 27.5 
 then twenty times as many waypoints checked clear
 ```
 
-The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/trimesh/tree/feat/pyg) branch: one `Animation` keying each link at every waypoint, then `scene.export("ur10.glb")` and `scene.render("ur10.webp")` (`docs/record_ur10.py`). The same planner also runs in the browser on trimkit.wasm, where you can drag the block and watch the arm plan again: [trimesh.github.io/trimkit/ur10](https://trimesh.github.io/trimkit/ur10/).
+The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/trimesh/tree/feat/pyg) branch: one `Animation` keying each link at every waypoint, then `scene.export("ur10.glb")` and `scene.render("ur10.webp")` (`docs/record_ur10.py`). The same planner also runs in the browser on trimkit.wasm, where you can drag the block and watch the arm plan again: [trimesh.github.io/trimkit/examples/ur10](https://trimesh.github.io/trimkit/examples/ur10/).
+
+### Example: rays
+
+`examples/rays.py`: a field of 64 spinning shapes, traced one ray per pixel. A `RayScene` builds each mesh's search tree once, and every query places its own instances, so moving all 64 shapes costs nothing but the next query's matrices. One `intersect` call draws the frame:
+
+![64 spinning shapes, traced one ray per pixel](https://raw.githubusercontent.com/trimesh/trimkit/main/docs/assets/rays.png)
+
+```
+129,600 rays against 64 instances of 3,340 faces in 4.4 ms: 29.3 M rays/s
+```
+
+The same field spins live in the browser on trimkit.wasm: [trimesh.github.io/trimkit/examples/rays](https://trimesh.github.io/trimkit/examples/rays/).
 
 ### Installed size
 

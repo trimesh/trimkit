@@ -1,8 +1,13 @@
 """
-Record `examples/ur10.py` for the docs, into `docs/assets/`:
-`ur10.json`, its plan as data for the WASM demo, then with trimesh's
-`feat/pyg` branch `ur10.glb`, the plan as an animated glTF, and
-`ur10.webp`, that animation rendered. Usage: `python docs/record_ur10.py`
+Record the examples for the docs, into `docs/assets/`. Usage: `python docs/record.py`
+
+- `examples/rays.py`, run there: `rays.png`, its frame, and `rays.json`,
+  its shapes as data for its WASM twin, with what it printed.
+- `examples/ur10.py`: `ur10.json`, its plan as data for its WASM twin, then
+  with trimesh's `feat/pyg` branch `ur10.glb`, the plan as an animated glTF,
+  and `ur10.webp`, that animation rendered.
+
+Each json holds the sha256 of the example it records, which the docs check.
 """
 
 import base64
@@ -20,7 +25,25 @@ from trimesh.visual.material import PBRMaterial
 
 assets, example = Path(__file__).parent / "assets", Path(__file__).parents[1] / "examples" / "ur10.py"
 sys.path.insert(0, str(example.parent))
+from rays import shapes  # noqa: E402
 from ur10 import PlannableScene, ur10_scene  # noqa: E402
+
+# examples/rays.py, run where its frame belongs, and its shapes with their face normals
+rays = example.with_name("rays.py")
+printed = subprocess.run(
+    [sys.executable, rays], cwd=assets, capture_output=True, text=True, check=True
+).stdout
+meshes = [
+    {
+        "vertices": m.vertices.ravel().tolist(),
+        "faces": m.faces.ravel().tolist(),
+        "normals": m.face_normals.ravel().tolist(),
+    }
+    for m in shapes()
+]
+(assets / "rays.json").write_text(
+    json.dumps({"meshes": meshes, "output": printed, "sha256": hashlib.sha256(rays.read_bytes()).hexdigest()})
+)
 
 robot, cubby, gripper, start, goal = ur10_scene()
 scene = PlannableScene(robot, cubby, gripper, tool_link="tool0", joint_gap=3)

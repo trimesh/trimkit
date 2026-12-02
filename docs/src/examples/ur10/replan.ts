@@ -1,8 +1,9 @@
 // Replanning for the UR10 demo: examples/ur10.py's planner, bending a cubic spline until every pair is
 // clear, with one trimkit.wasm `collides` call an evaluation. The spline's weights, the chain, the hulls
 // and the pairs are Python's, as data. It runs in its own worker: `replanner` starts this file as one.
+// #region boilerplate: imports, forward kinematics and a bounded L-BFGS
 import { Matrix4, Vector3 } from "three";
-import { CollisionScene, Trimkit } from "../trimkit.ts";
+import { CollisionScene, Trimkit } from "../../trimkit.ts";
 import { decode, type Plan, type Raw, type Recording } from "./recording.ts";
 
 type Vector = Float64Array<ArrayBufferLike>;
@@ -63,19 +64,32 @@ export function minimize(f: Objective, start: Vector, lower: Vector, upper: Vect
   }
   return { x, evaluations };
 }
+// #endregion
 
-// The planner for `data`'s scene: `plan(moved)` bends a path from the start to a goal gripping the
-// block where `moved` carried it, or says why there is none
+// The planner for `data`'s scene: `plan(moved, from)` bends a path from the start (or a new one with the
+// fingers at `from`) to a goal gripping the block where `moved` carried it, or says why there is none
 export function planner(data: Recording, trimkit: Trimkit) {
+  // trimkit's collision scene of every convex hull: the arm's, the gripper's, the cubby's and the block
+  const scene = new CollisionScene(trimkit, data.hulls, true);
+  // #region boilerplate: sizes, bounds, and the spline's joint angles
   const m = data.hulls.length,
     J = data.start.length,
     C = data.weights.length / 101;
-  const scene = new CollisionScene(trimkit, data.hulls, true);
   const axes = data.chain
     .filter((j) => j.joint >= 0)
     .sort((a, b) => a.joint - b.joint)
     .map((j) => j.axis);
   const bound = (k: number, n: number) => Float64Array.from({ length: n * J }, (_, i) => data.limits[i % J][k]);
+  // joint angles at each row of `weights`, along the spline of C control points `points`
+  const along = (weights: number[], points: Vector) =>
+    Float64Array.from({ length: (weights.length / C) * J }, (_, i) =>
+      dot(
+        weights.slice(C * Math.floor(i / J), C * Math.floor(i / J) + C),
+        points.filter((_, k) => k % J === i % J),
+      ),
+    );
+  // #endregion
+
   // every waypoint's meshes as instances, and the pairs measured at each, offset by waypoint
   const batches = new Map<number, { index: BigInt64Array; pairs: BigInt64Array }>();
   const batch = (n: number) =>
@@ -88,15 +102,7 @@ export function planner(data: Recording, trimkit: Trimkit) {
         ),
       })
       .get(n)!;
-  // joint angles at each row of `weights`, along the spline of C control points `points`
-  const along = (weights: number[], points: Vector) =>
-    Float64Array.from({ length: (weights.length / C) * J }, (_, i) =>
-      dot(
-        weights.slice(C * Math.floor(i / J), C * Math.floor(i / J) + C),
-        points.filter((_, k) => k % J === i % J),
-      ),
-    );
-  // every link's pose at each waypoint, and the pairs within `within` there, the block where `moved` put it
+  // every link's pose at each waypoint, and every pair within `within` at all of them, from ONE `collides`
   function measure(angles: Vector, moved: Matrix4, within: number) {
     const poses = Array.from({ length: angles.length / J }, (_, w) => forward(data, angles.subarray(J * w, J * w + J)));
     const matrices = Float64Array.from(
@@ -111,8 +117,8 @@ export function planner(data: Recording, trimkit: Trimkit) {
   }
   // the squared shortfall in clearance plus the bending, and its gradient, as ur10.py's `cost`
   let clear = false;
-  function cost(free: Vector, goal: Vector, moved: Matrix4, target: number): [number, Vector] {
-    const points = Float64Array.of(...data.start, ...free, ...goal),
+  function cost(free: Vector, start: Vector, goal: Vector, moved: Matrix4, target: number): [number, Vector] {
+    const points = Float64Array.of(...start, ...free, ...goal),
       gradient = new Float64Array(C * J);
     const { poses, found } = measure(along(data.weights, points), moved, target);
     let value = 0;
@@ -146,36 +152,26 @@ export function planner(data: Recording, trimkit: Trimkit) {
     }
     return [0.5 * value, gradient.subarray(J, J * (C - 1))];
   }
-  // Joint angles with the fingers' center at the block's and closing across it as at the goal, from any
-  // side that keeps them so (the front, or above when it lies low): by the same minimizer, on Jᵀe
-  const held = forward(data, data.goal)[data.tool].clone().multiply(data.grip);
-  function reach(moved: Matrix4, seed: Vector) {
-    const center = position(moved.clone().multiply(held)),
-      y = new Vector3(0, 1, 0);
+
+  // #region boilerplate: inverse kinematics, and the rounds of ur10.py's `plan`
+  // Joint angles with the fingers' center at `center` and closing across the block as at the goal, from
+  // any side that keeps them so (the front, or above when it lies low): by the same minimizer, on Jᵀe
+  const y = new Vector3(0, 1, 0);
+  function reach(center: Vector3, seed: Vector) {
     const error = (q: Vector) => {
       const poses = forward(data, q),
-        fingers = poses[data.tool].clone().multiply(data.grip);
-      const closing = y.clone().transformDirection(fingers);
-      return {
-        poses,
-        closing,
-        point: position(fingers),
-        off: center.clone().sub(position(fingers)),
-        aside: y.clone().sub(closing),
-      };
+        fingers = poses[data.tool].clone().multiply(data.grip),
+        closing = y.clone().transformDirection(fingers);
+      const point = position(fingers);
+      return { poses, closing, point, off: center.clone().sub(point), aside: y.clone().sub(closing) };
     };
     const f = (q: Vector): [number, Vector] => {
       const { poses, closing, point, off, aside } = error(q);
       const gradient = Float64Array.from(axes, (axis, j) => {
         const pose = poses[data.joint_link[j]],
-          a = axis.clone().transformDirection(pose);
-        return (
-          -a
-            .clone()
-            .cross(point.clone().sub(position(pose)))
-            .dot(off) -
-          0.04 * a.clone().cross(closing).dot(aside)
-        );
+          a = axis.clone().transformDirection(pose),
+          lever = point.clone().sub(position(pose));
+        return -a.clone().cross(lever).dot(off) - 0.04 * a.clone().cross(closing).dot(aside);
       });
       return [0.5 * (off.lengthSq() + 0.04 * aside.lengthSq()), gradient];
     };
@@ -183,38 +179,37 @@ export function planner(data: Recording, trimkit: Trimkit) {
       { off, aside } = error(q);
     return off.length() < 1e-3 && aside.length() < 1e-2 ? q : undefined;
   }
-  let goal: Vector = Float64Array.from(data.goal);
-  return (moved: Matrix4): Plan | string => {
+  // where the fingers close around the block, as Python's goal has them
+  const held = position(forward(data, data.goal)[data.tool].clone().multiply(data.grip));
+  let start: Vector = Float64Array.from(data.start),
+    goal: Vector = Float64Array.from(data.goal);
+  return (moved: Matrix4, from?: Vector3): Plan | string => {
     const tic = performance.now(),
-      reached = reach(moved, goal);
-    if (!reached) return "out of reach";
+      begun = from ? reach(from, start) : start,
+      reached = reach(held.clone().applyMatrix4(moved), goal);
+    if (!begun) return "the start is out of reach";
+    if (!reached) return "the block is out of reach";
     // a goal touching anything has no path; one merely closer than the clearance gets one round, as no
     // round can move its fixed end, and its dense check says how close
     const near = measure(reached, moved, data.clearance).found.distances;
     if (near.some((d) => d <= 0)) return "no grasp clear of the cubby";
-    goal = reached;
-    const ends = (free: Vector) => Float64Array.of(...data.start, ...free, ...goal);
+    if (measure(begun, moved, 0).found.distances.length) return "the start is in a wall";
+    [start, goal] = [begun, reached];
+    const ends = (free: Vector) => Float64Array.of(...start, ...free, ...goal);
     let free: Vector = Float64Array.from(
       { length: (C - 2) * J },
-      (_, i) => data.start[i % J] + ((Math.floor(i / J) + 1) / (C - 1)) * (goal[i % J] - data.start[i % J]),
+      (_, i) => start[i % J] + ((Math.floor(i / J) + 1) / (C - 1)) * (goal[i % J] - start[i % J]),
     );
     let target = 1.1 * data.clearance,
       rounds = 0,
       evaluations = 0,
       best = { checked: -Infinity, free };
     while (rounds++ < (near.length ? 1 : 5)) {
-      const solved = minimize(
-        (x) => cost(x, goal, moved, target),
-        free,
-        bound(0, C - 2),
-        bound(1, C - 2),
-        () => clear,
-      );
+      const objective = (x: Vector) => cost(x, start, goal, moved, target);
+      const solved = minimize(objective, free, bound(0, C - 2), bound(1, C - 2), () => clear);
       ((evaluations += solved.evaluations), (free = solved.x));
-      const checked = Math.min(
-        Infinity,
-        ...measure(along(data.checks, ends(free)), moved, data.clearance).found.distances,
-      );
+      const dense = measure(along(data.checks, ends(free)), moved, data.clearance).found.distances;
+      const checked = Math.min(Infinity, ...dense);
       if (checked > best.checked) best = { checked, free };
       if (checked >= data.clearance) break;
       target += 2 * (data.clearance - checked);
@@ -223,18 +218,14 @@ export function planner(data: Recording, trimkit: Trimkit) {
     // the plan as the demo plays it, as Python's is recorded: link poses, the fingers' path, each waypoint's clearance
     const { poses, found } = measure(along(data.weights, ends(best.free)), moved, 0.1),
       clearance = new Float32Array(101).fill(0.1);
-    found.distances.forEach(
-      (d, s) =>
-        (clearance[Math.floor(Number(found.pairs[2 * s]) / m)] = Math.min(
-          clearance[Math.floor(Number(found.pairs[2 * s]) / m)],
-          d,
-        )),
-    );
+    found.distances.forEach((d, s) => {
+      const w = Math.floor(Number(found.pairs[2 * s]) / m);
+      clearance[w] = Math.min(clearance[w], d);
+    });
+    const fingers = (links: Matrix4[]) => position(links[data.tool].clone().multiply(data.grip)).toArray();
     return {
       poses: Float32Array.from(poses.flatMap((links) => links.flatMap((pose) => pose.clone().transpose().elements))),
-      path: Float32Array.from(
-        poses.flatMap((links) => position(links[data.tool].clone().multiply(data.grip)).toArray()),
-      ),
+      path: Float32Array.from(poses.flatMap(fingers)),
       clearance,
       stats: {
         ms: performance.now() - tic,
@@ -245,10 +236,12 @@ export function planner(data: Recording, trimkit: Trimkit) {
       },
     };
   };
+  // #endregion
 }
 
-// Start this file as a worker planning for `raw`: an answer is `undefined` once a newer request replaced its own
-export function replanner(raw: Raw, wasm: URL) {
+// #region boilerplate: this file as a worker, answering only the latest request
+export type Replan = (moved: Matrix4, from?: Vector3) => Promise<Plan | string | undefined>;
+export function replanner(raw: Raw, wasm: URL): Replan {
   const worker = new Worker(new URL("./replan.ts", import.meta.url), { type: "module" });
   const waiting = new Map<number, (plan: Plan | string | undefined) => void>();
   let latest = 0;
@@ -257,23 +250,23 @@ export function replanner(raw: Raw, wasm: URL) {
     waiting.delete(id)
   );
   worker.postMessage({ raw, wasm: wasm.href });
-  return (moved: Matrix4) =>
-    new Promise<Plan | string | undefined>(
-      (resolve) => (waiting.set(++latest, resolve), worker.postMessage({ id: latest, moved: moved.elements })),
-    );
+  return (moved, from) =>
+    new Promise((resolve) => {
+      waiting.set(++latest, resolve);
+      worker.postMessage({ id: latest, moved: moved.elements, from: from?.toArray() });
+    });
 }
 
-// the worker's side: plan the latest request, skipping any a newer one replaced
 if (typeof (globalThis as any).WorkerGlobalScope !== "undefined") {
-  let plan: Promise<(moved: Matrix4) => Plan | string>,
+  let plan: Promise<(moved: Matrix4, from?: Vector3) => Plan | string>,
     latest = 0;
   onmessage = async ({ data }: MessageEvent) => {
     if (data.raw) return void (plan = Trimkit.load(data.wasm).then((trimkit) => planner(decode(data.raw), trimkit)));
     latest = data.id;
-    await new Promise((resolve) => setTimeout(resolve));
-    postMessage({
-      id: data.id,
-      answer: data.id === latest ? (await plan)(new Matrix4().fromArray(data.moved)) : undefined,
-    });
+    await new Promise((resolve) => setTimeout(resolve)); // let any newer request arrive first
+    const from = data.from && new Vector3(...data.from);
+    const answer = data.id === latest ? (await plan)(new Matrix4().fromArray(data.moved), from) : undefined;
+    postMessage({ id: data.id, answer });
   };
 }
+// #endregion

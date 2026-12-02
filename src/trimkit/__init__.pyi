@@ -387,6 +387,15 @@ class TriangulateEngine(enum.IntEnum):
       mapbox/earcut.hpp's ear clipping, the default: fastest on convex rings, and never refuses a ring.
     CDT
       CDT's constrained Delaunay triangulation: tiles exactly with any holes, is faster on long concave rings, and refuses rings whose edges cross.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> import trimkit
+    >>> square = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    >>> vertices, faces = trimkit.triangulate(square, engine=trimkit.TriangulateEngine.CDT)
+    >>> faces.shape
+    (2, 3)
     """
 
     EARCUT = 0

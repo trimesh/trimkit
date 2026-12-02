@@ -23,14 +23,15 @@ import re
 import sys
 from pathlib import Path
 
-from builder import ROOT, pyproject
+from builder import ROOT, load, pyproject
 
 STUBS = ROOT / "src" / "trimkit"
 WASM = ROOT / "src" / "wasm.cpp"
 DOCS = ROOT / "docs"
-# the example the docs record, and what they recorded of it (docs/record_ur10.py)
-EXAMPLE = ROOT / "examples" / "ur10.py"
-RECORDED = DOCS / "assets" / "ur10.json"
+# each example the docs record, by what they recorded of it (docs/record.py)
+EXAMPLES = {DOCS / "assets" / f"{name}.json": ROOT / "examples" / f"{name}.py" for name in ("ur10", "rays")}
+# the README's own words, above the line its generated part starts at
+OWN_WORDS = "## // Claude Slop"
 README = ROOT / "README.md"
 START, END = "<!-- api:start -->", "<!-- api:end -->"
 
@@ -246,19 +247,20 @@ def wasm_exports() -> dict:
 
 
 def check_recorded() -> None:
-    # the docs' recording is of the example as it is now: one changed since
-    # is recorded again (`python docs/record_ur10.py`)
-    recorded = json.loads(RECORDED.read_text())["sha256"]
-    if recorded != hashlib.sha256(EXAMPLE.read_bytes()).hexdigest():
-        stale = f"{RECORDED.relative_to(ROOT)} records an older {EXAMPLE.relative_to(ROOT)}"
-        sys.exit(f"{stale}: run docs/record_ur10.py")
+    # the docs' recordings are of the examples as they are now: one changed
+    # since is recorded again (`python docs/record.py`)
+    for recorded, example in EXAMPLES.items():
+        if json.loads(recorded.read_text())["sha256"] != hashlib.sha256(example.read_bytes()).hexdigest():
+            stale = f"{recorded.relative_to(ROOT)} records an older {example.relative_to(ROOT)}"
+            sys.exit(f"{stale}: run docs/record.py")
 
 
 def site(directory: Path, module: Path) -> None:
     """
     Everything the docs site shows of the code, as `directory/site.json`:
-    each module's docstring and entries, trimkit.wasm's exports and size
-    (`module`), and the examples' sources, read as the page shows them.
+    the README's own words, each module's docstring and entries, trimkit.wasm's
+    exports and size (`module`), every library it binds, and the examples'
+    sources, read as the page shows them.
     """
     check_recorded()
     modules = [
@@ -272,12 +274,26 @@ def site(directory: Path, module: Path) -> None:
             ("trimkit.exchange", STUBS / "exchange.pyi", "exchange."),
         )
     ]
-    sources = {
-        path.name: path.read_text()
-        for path in (EXAMPLE, DOCS / "src" / "ur10" / "demo.ts", DOCS / "src" / "ur10" / "replan.ts")
-    }
+    demos = DOCS / "src" / "examples"
+    sources = {example.name: example.read_text() for example in EXAMPLES.values()}
+    sources |= {path.relative_to(demos).as_posix(): path.read_text() for path in sorted(demos.glob("*/*.ts"))}
+    # each library compiled in, with the parts that bind it
+    manifest = load()
+    upstreams = [
+        {
+            "name": upstream.name,
+            "repo": upstream.repo,
+            "url": f"https://{upstream.host}/{upstream.repo}",
+            "commit": upstream.commit,
+            "license": upstream.spdx,
+            "parts": [part.name for part in manifest.parts.values() if upstream in part.upstreams],
+        }
+        for upstream in manifest.compiled_in
+    ]
     data = {
         "version": pyproject()["project"]["version"],
+        "readme": README.read_text().split(OWN_WORDS)[0],
+        "upstreams": upstreams,
         "modules": modules,
         "wasm": wasm_exports(),
         "wasm_bytes": module.stat().st_size,

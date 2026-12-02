@@ -1,48 +1,34 @@
-// The abstract: what trimkit is, from its module docstring, and what it does, from every name's
+// The front page: the README as its author wrote it, what every name does, and every library bound
 import { render } from "preact";
-import { Code, Layout, Prose } from "./components";
+import { Layout, Markdown } from "./components";
 import site from "./generated/site.json";
 
 const webp = new URL("../assets/ur10.webp", import.meta.url).href;
-const [main] = site.modules;
-// a numpydoc docstring's text before its first section
-const abstract = main.doc.split(/\n\w[\w ]*\n-+\n/)[0];
-const built = main.doc.split("Built from:")[1]?.trim().replace(/\.$/, "").split(", ") ?? [];
+// the README's own words, its title set as the page's, and the figure after its first section
+const [opening, rest] = site.readme.replace(/^# trimkit\s*/, "").split(/(?=^### Motivation)/m);
 
-function Abstract() {
+function Front() {
   return (
     <Layout root="" here="">
       <h1>
         trim<em>kit</em>
       </h1>
-      <p class="subtitle">
-        Collisions, rays, triangulation, decomposition, atlases, simplification, compression and SVG paths: from Python,
-        or from a {(site.wasm_bytes / 1e6).toFixed(1)} MB WebAssembly module.
-      </p>
-      <div class="abstract">
-        <span class="label">Abstract</span>
-        <Prose text={abstract} />
-      </div>
-      <h2>Install</h2>
-      <Code code="pip install trimkit" language="bash" />
-      <span class="note">
-        One stable-ABI wheel per platform, for every CPython from 3.12 on. Its only dependency is numpy.
-      </span>
+      <Markdown text={opening} />
       <figure class="wide">
-        <a href="ur10/">
+        <a href="examples/ur10/">
           <img src={webp} alt="A UR10e arm reaching into a cubby around a block" />
         </a>
         <figcaption>
-          A UR10e plans into a cubby in 30 ms with one <code>CollisionScene.collides</code> call an evaluation. The{" "}
-          <a href="ur10/">example</a> runs live in the browser too, on trimkit.wasm.
+          A UR10e plans into a cubby with one <code>CollisionScene.collides</code> call an evaluation. The{" "}
+          <a href="examples/">examples</a> run live in the browser too, on trimkit.wasm.
         </figcaption>
       </figure>
+      <Markdown text={rest} />
       <h2>What it does</h2>
       <table>
         <tbody>
           {site.modules.flatMap((module) =>
             module.entries
-              .filter((entry) => !entry.name.includes(".") || entry.name.startsWith("exchange."))
               .filter((entry) => entry.kind !== "method" && entry.kind !== "property")
               .map((entry) => (
                 <tr>
@@ -58,18 +44,35 @@ function Abstract() {
         </tbody>
       </table>
       <h2>References</h2>
-      <p class="references">
-        Every library is vendored at a pinned commit, built from source, and fuzzed where we bind it:{" "}
-        {built.map((name, i) => (
-          <>
-            {i > 0 && ", "}
-            <code>{name}</code>
-          </>
-        ))}
-        .
-      </p>
+      <p>Every library is vendored at a pinned commit, built from source, and fuzzed where trimkit binds it.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>library</th>
+            <th>bound by</th>
+            <th>license</th>
+            <th>commit</th>
+          </tr>
+        </thead>
+        <tbody>
+          {site.upstreams.map((upstream) => (
+            <tr>
+              <td>
+                <a href={upstream.url}>{upstream.repo}</a>
+              </td>
+              <td>{upstream.parts.join(", ") || "every part"}</td>
+              <td>{upstream.license}</td>
+              <td>
+                <a href={`${upstream.url}/tree/${upstream.commit}`}>
+                  <code>{upstream.commit.slice(0, 7)}</code>
+                </a>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </Layout>
   );
 }
 
-render(<Abstract />, document.getElementById("root")!);
+render(<Front />, document.getElementById("root")!);

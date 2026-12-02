@@ -12,8 +12,9 @@ import bash from "highlight.js/lib/languages/bash";
 import cpp from "highlight.js/lib/languages/cpp";
 import python from "highlight.js/lib/languages/python";
 import typescript from "highlight.js/lib/languages/typescript";
+import { marked } from "marked";
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import site from "./generated/site.json";
 
 hljs.registerLanguage("python", python);
@@ -25,33 +26,14 @@ const logo = new URL("./logo.svg", import.meta.url).href;
 export const version = site.version;
 export type Entry = (typeof site.modules)[number]["entries"][number];
 
-// the theme chosen, else dark
-const theme = () => {
-  try {
-    return localStorage.getItem("theme") ?? "dark";
-  } catch {
-    return "dark";
-  }
-};
-document.documentElement.dataset.theme = theme();
-
 const PAGES = [
-  ["", "Abstract"],
+  ["", "README"],
   ["api/", "Reference"],
-  ["ur10/", "UR10"],
+  ["examples/", "Examples"],
 ] as const;
 
 // a page of the site, `root` the way back to its top
 export function Layout({ root, here, children }: { root: string; here: string; children: ComponentChildren }) {
-  const [dark, setDark] = useState(theme() === "dark");
-  const flip = () => {
-    const next = dark ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    try {
-      localStorage.setItem("theme", next);
-    } catch {}
-    setDark(!dark);
-  };
   return (
     <div class="page">
       <header class="masthead">
@@ -65,15 +47,14 @@ export function Layout({ root, here, children }: { root: string; here: string; c
               {name}
             </a>
           ))}
+          <a class="github" href="https://github.com/trimesh/trimkit">
+            GitHub
+          </a>
         </nav>
-        <button onClick={flip} aria-label="theme">
-          {dark ? "paper" : "ink"}
-        </button>
       </header>
       {children}
       <footer>
-        trimkit {version} · MIT · thin bindings to coal, tinybvh, meshoptimizer, earcut, CDT, V-HACD, xatlas, draco and
-        our own contour and svgpath · <a href="https://github.com/trimesh/trimkit">github.com/trimesh/trimkit</a>
+        trimkit {version} · MIT · <a href="https://github.com/trimesh/trimkit">github.com/trimesh/trimkit</a>
       </footer>
     </div>
   );
@@ -184,5 +165,38 @@ export function ApiEntry({ entry }: { entry: Entry }) {
         )}
       {entry.examples && <Code code={entry.examples.replace(/^ {0,4}/gm, "")} language="python" />}
     </section>
+  );
+}
+
+// source as a reader sees it: each `// #region boilerplate: what` folded shut under its name, the rest open
+export function Source({ code, language }: { code: string; language: string }) {
+  const parts = code.split(/^[ \t]*\/\/ #region ([^\n]*)\n([\s\S]*?)^[ \t]*\/\/ #endregion\n/m);
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 3 === 0 ? (
+          part.trim() && <Code code={part.replace(/^\n+/, "")} language={language} />
+        ) : i % 3 === 2 ? (
+          <details class="fold">
+            <summary>
+              {parts[i - 1]} · {part.trimEnd().split("\n").length} lines
+            </summary>
+            <Code code={part} language={language} />
+          </details>
+        ) : null,
+      )}
+    </>
+  );
+}
+
+// markdown as written, its code blocks highlighted
+export function Markdown({ text }: { text: string }) {
+  const element = useRef<HTMLDivElement>(null);
+  useEffect(
+    () => element.current!.querySelectorAll("pre code").forEach((code) => hljs.highlightElement(code as HTMLElement)),
+    [text],
+  );
+  return (
+    <div ref={element} class="markdown" dangerouslySetInnerHTML={{ __html: marked.parse(text, { async: false }) }} />
   );
 }

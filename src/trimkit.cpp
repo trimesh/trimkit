@@ -42,16 +42,18 @@ namespace trimkit {
 
 // An enumeration from the one table its values come from: member i is
 // table[i].name, with table[i].doc as its docstring, and the class docstring
-// is `summary` then a numpy Attributes section naming every member
+// is `summary`, a numpy Attributes section naming every member, and its
+// `example`, an Examples section the tests run like every other
 template <typename Enum, typename Entry, std::size_t COUNT>
-static void bind_enum(const nb::module_& scope, const char* name, const char* summary, const Entry (&table)[COUNT]) {
+static void bind_enum(const nb::module_& scope, const char* name, const char* summary, const Entry (&table)[COUNT],
+                      const char* example) {
     // one per enumeration, alive as long as the module that shows it
     static const std::string DOC = [&] {
         std::string text = std::string(summary) + "\n\nAttributes\n----------\n";
         for (const Entry& entry : table) {
             text += std::string(entry.name) + "\n  " + entry.doc + "\n";
         }
-        return text;
+        return text + "\nExamples\n--------\n" + example;
     }();
     nb::enum_<Enum> bound(scope, name, nb::is_arithmetic(), DOC.c_str());
     for (std::size_t i = 0; i < COUNT; i++) {
@@ -291,7 +293,12 @@ static_assert(svgpath::LINE == 0 && svgpath::QUADRATIC == 1 && svgpath::CUBIC ==
               "SVG_KINDS lists svgpath's kinds in its order");
 
 static void bind_svg(nb::module_& m) {
-    trimkit::bind_enum<svgpath::SvgKind>(m, "SvgKind", "What drew an SvgSegment, its `kind` field.", SVG_KINDS);
+    trimkit::bind_enum<svgpath::SvgKind>(m, "SvgKind", "What drew an SvgSegment, its `kind` field.", SVG_KINDS,
+                                         R"(>>> from trimkit import exchange
+>>> vertices, segments = exchange.svg_parse("M 0 0 L 1 0 Q 2 0 2 1")
+>>> [exchange.SvgKind(kind).name for kind in segments["kind"]]
+['LINE', 'QUADRATIC']
+)");
 
     const nb::object segment_dtype = make_segment_dtype();
     m.attr("SvgSegment") = segment_dtype;
@@ -969,7 +976,13 @@ static std::tuple<trimkit::Out<double>, trimkit::Out<std::int64_t>> triangulate(
 
 static void bind_triangulate(nb::module_& m) {
     trimkit::bind_enum<trimkit::TriangulateEngine>(m, "TriangulateEngine", "How `triangulate` fills a polygon.",
-                                                   TRIANGULATE_ENGINES);
+                                                   TRIANGULATE_ENGINES, R"(>>> import numpy as np
+>>> import trimkit
+>>> square = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+>>> vertices, faces = trimkit.triangulate(square, engine=trimkit.TriangulateEngine.CDT)
+>>> faces.shape
+(2, 3)
+)");
     m.def("triangulate", &triangulate, nb::arg("exterior"), nb::arg("interiors") = nb::tuple(), nb::kw_only(),
           nb::arg("engine").none() = nb::none(),
           R"(Triangulate a polygon with holes.
@@ -1463,14 +1476,30 @@ nb::typed<nb::list, nb::bytes> meshopt_encode(const trimkit::ByteRows& views_arg
 
 static void bind_compression(nb::module_& m) {
     trimkit::bind_enum<DracoKind>(m, "DracoKind", "What a draco attribute holds, as `draco_encode` takes it.",
-                                  DRACO_KIND_NAMES);
+                                  DRACO_KIND_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> kinds = np.array([exchange.DracoKind.POSITION, exchange.DracoKind.NORMAL], dtype=np.int64)
+>>> kinds.tolist()
+[0, 1]
+)");
     trimkit::bind_enum<trimkit::MeshoptMode>(
         m, "MeshoptMode", "How a meshopt bufferView is encoded: the extension's `mode`, by the same name.",
-        MESHOPT_MODE_NAMES);
+        MESHOPT_MODE_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> modes = np.array([exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptMode.TRIANGLES], dtype=np.int64)
+>>> modes.tolist()
+[0, 1]
+)");
     trimkit::bind_enum<trimkit::MeshoptFilter>(m, "MeshoptFilter",
                                                "What a meshopt bufferView's bytes are filtered by: the extension's "
                                                "`filter`, by the same name.",
-                                               MESHOPT_FILTER_NAMES);
+                                               MESHOPT_FILTER_NAMES, R"(>>> import numpy as np
+>>> from trimkit import exchange
+>>> mode, octahedral = exchange.MeshoptMode.ATTRIBUTES, exchange.MeshoptFilter.OCTAHEDRAL
+>>> layouts = np.array([[100, 8, mode, octahedral]], dtype=np.int64)
+>>> layouts.tolist()
+[[100, 8, 0, 1]]
+)");
     m.def("draco_encode", &draco_encode, nb::arg("faces"), nb::arg("attributes"), nb::arg("kinds"), nb::kw_only(),
           nb::arg("quantization_bits").none() = nb::none(),
           R"(Compress a glTF triangle primitive, keeping vertex order.

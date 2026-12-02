@@ -15,17 +15,6 @@
   --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
   color-scheme: dark;
 }
-:root[data-theme="light"] {
-  --paper: #f3eee3;
-  --plate: #ebe4d6;
-  --ink: #16130f;
-  --muted: #6b645e;
-  --rule: #d6cdbd;
-  --accent: #b3185d;
-  --accent-deep: #7a1232;
-  --code: #e8e0d0;
-  color-scheme: light;
-}
 
 // -- the page --------------------------------------------------------------------
 * {
@@ -77,7 +66,6 @@ a {
   }
   .name {
     font-size: 1.6rem;
-    font-style: italic;
     letter-spacing: 0.01em;
     text-decoration: none;
   }
@@ -97,15 +85,10 @@ a {
       }
     }
   }
-  button {
-    font: inherit;
-    font-size: 0.95rem;
-    background: none;
+  .github {
     border: 1px solid var(--rule);
     border-radius: 999px;
-    color: var(--muted);
-    padding: 0.1rem 0.7rem;
-    cursor: pointer;
+    padding: 0 0.7rem;
     &:hover {
       color: var(--accent);
       border-color: var(--accent);
@@ -121,6 +104,7 @@ h1 {
   letter-spacing: -0.01em;
   margin: 0 0 0.5rem;
   em {
+    font-style: normal;
     color: var(--accent);
   }
 }
@@ -134,12 +118,6 @@ h2 {
   font-weight: 500;
   font-size: 1.45rem;
   margin: 3rem 0 0.75rem;
-  &::before {
-    content: "§" counter(section);
-    color: var(--accent);
-    font-variant: small-caps;
-    margin-right: 0.6rem;
-  }
 }
 h3 {
   font-weight: 600;
@@ -150,14 +128,6 @@ h3 {
   font-variant: small-caps;
   letter-spacing: 0.08em;
   color: var(--muted);
-}
-.abstract {
-  border-left: 2px solid var(--accent);
-  padding-left: 1.25rem;
-  .label {
-    display: block;
-    margin-bottom: 0.25rem;
-  }
 }
 code {
   font: 0.86em var(--mono);
@@ -382,4 +352,18 @@ footer {
   border-top: 1px solid var(--rule);
   font-size: 0.85rem;
   color: var(--muted);
+}
+
+// boilerplate, folded shut until asked for
+details.fold {
+  margin: 0.5rem 0;
+  summary {
+    cursor: pointer;
+    font-variant: small-caps;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    &:hover {
+      color: var(--accent);
+    }
+  }
 }
