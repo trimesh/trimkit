@@ -290,7 +290,8 @@ def site(directory: Path, module: Path) -> None:
     Everything the docs site shows of the code, as `directory/site.json`:
     the README's own words, each module's docstring up to its first section
     and its entries, trimkit.wasm's exports and size (`module`), and the
-    sources the example pages show.
+    sources the example pages show, and their docstrings as their pages'
+    words.
     """
     check_recorded()
     modules = [
@@ -307,6 +308,13 @@ def site(directory: Path, module: Path) -> None:
     demos = DOCS / "src" / "examples"
     shown = [*EXAMPLES.values(), ROOT / "examples" / "boxes.mjs"]
     sources = {example.name: example.read_text() for example in shown}
+    # each example's docstring as written, but for its `# ` title line: the page has its own
+    intros = {}
+    for example in EXAMPLES.values():
+        title, _, words = ast.get_docstring(ast.parse(example.read_text())).partition("\n")
+        if not title.startswith("# "):
+            raise ValueError(f"{example.name}: its docstring doesn't start with a `# ` title")
+        intros[example.stem] = words.strip()
     # and the demos' code the example pages show
     for name in ("rays/demo.ts", "ur10/demo.ts", "ur10/replan.ts"):
         sources[name] = (demos / name).read_text()
@@ -317,6 +325,7 @@ def site(directory: Path, module: Path) -> None:
         "wasm": wasm_exports(),
         "wasm_bytes": module.stat().st_size,
         "sources": sources,
+        "intros": intros,
     }
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "site.json").write_text(json.dumps(data, indent=1))

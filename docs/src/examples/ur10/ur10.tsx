@@ -1,5 +1,7 @@
 // The UR10 example: Python's plan, recorded, beside the same planner live on trimkit.wasm
 import { render } from "preact";
+import { Markdown } from "../../components";
+import site from "../../generated/site.json";
 import { Example, type Cell } from "../example";
 import { mount, type Stats } from "./demo";
 
@@ -64,21 +66,7 @@ render(
       install: "pip install trimkit robot_descriptions xacrodoc yourdfpy sympy scipy",
     }}
   >
-    <p>
-      The arm swings from one side into a cubby until its fingers close around the block. Its path is a clamped cubic
-      spline in joint space, its ends fixed, which L-BFGS bends until every pair of meshes is 25 mm apart at 101
-      waypoints. Each evaluation is one <code>CollisionScene.collides</code> call over every waypoint at once: 14,342
-      pairs, with their distances, witness points and normals, which give the gradient directly.
-    </p>
-    <span class="note">
-      The gradient is how fast each closest point moves along its normal as each joint turns:{" "}
-      <code>(p − o) · (n × a)</code>, for a joint at <code>o</code> turning about <code>a</code>.
-    </span>
-    <p>
-      <b>WASM</b> runs that planner in this page. Drag the block and it falls and slides against everything else, from a{" "}
-      <code>collides</code> call every physics step; drag the sphere to start somewhere else. When things settle, the
-      arm plans again. <b>Python</b> is <code>examples/ur10.py</code> as it ran.
-    </p>
+    <Markdown text={site.intros.ur10} />
     <p class="credit">
       The arm is Universal Robots' UR10e description (BSD-3-Clause), and the gripper the Robotiq 2F-85 from
       a-price/robotiq_arg85_description (BSD): both as <code>robot_descriptions</code> fetches them.
