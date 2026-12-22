@@ -1,8 +1,9 @@
 // Property: any mesh built from the fuzz input encodes as
-// `trimkit.exchange.draco_encode` does (src/sandbox/draco.cpp, sequential, so the
-// order is kept) and decodes back with exactly the same faces, positions
-// within one quantization step, and integers of any range draco can hold
-// exactly. A range it can't hold is refused, never written wrong.
+// `trimkit.exchange.draco_encode` does, by the same call into the sandbox
+// (src/sandbox/sandbox.cpp; sequential, so the order is kept), and decodes
+// back with exactly the same faces, positions within one quantization step,
+// and integers of any range draco can hold exactly. A range it can't hold is
+// refused, never written wrong.
 #include "../../src/trimkit.hpp"
 
 #include <fuzzer/FuzzedDataProvider.h>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -48,7 +50,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         {position.data(), trimkit::DracoComponent::FLOAT32, 3, 0},
         {integer.data(), trimkit::DracoComponent::INT32, 1, 4}};
     std::vector<char> encoded;
-    if (!trimkit::draco_encode_mesh(triangles.data(), triangles.size(), points, attributes, bits, &encoded).empty()) {
+    std::string refusal;
+    trimkit::sandbox_draco_encode(triangles, points, attributes, bits, &encoded, &refusal);
+    if (!refusal.empty()) {
         if (!too_wide) {
             __builtin_trap();
         }
@@ -58,7 +62,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         __builtin_trap();  // a range draco can't hold must be refused
     }
     trimkit::DracoDecoded read;
-    trimkit::draco_decode_mesh(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(), &read);
+    trimkit::sandbox_draco_decode(reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(), &read);
     if (!read.refusal.empty()) {
         __builtin_trap();  // draco must read back what it just wrote
     }

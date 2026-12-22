@@ -41,13 +41,14 @@
 # module includes (src/contour.hpp, src/svgpath.hpp):
 #   upstreams          what it compiles in
 #   fuzz               libFuzzer harnesses check/fuzz/HARNESS.cpp, linked with
-#                      the part's unit, the very object the extension links
+#                      the part's unit, the very object the extension links,
+#                      and a guest's with the sandbox and the allocation door
 #   seeds              a program check/fuzz/SEEDS.cpp writing seeds for harness NAME
 #   guest              true for a sandboxed library (src/sandbox/draco.hpp):
 #                      its unit, src/sandbox/NAME.cpp, is compiled into the
 #                      sandbox's guest by `uv run scripts guest`, never into
-#                      the module, and natively only for its fuzz harnesses
-#                      and the checks of our code. A part that isn't a
+#                      the module, and natively only for its seeds, its fuzz
+#                      harnesses' replies and the checks of our code. A part that isn't a
 #                      guest may keep its unit there too (the sandbox's host)
 #
 # [extension], the one extension, the package `trimkit` itself:
@@ -97,9 +98,9 @@ apple_clang = [16, 17]
 "macos aarch64" = "Apple clang version 17.0.0 (clang-1700.0.13.5) | libc++ 190102 | macos sdk __MAC_15_5"
 "macos x86_64" = "Apple clang version 17.0.0 (clang-1700.0.13.5) | libc++ 190102 | macos sdk __MAC_15_5"
 # the fetched LLVM below, with the runner image's Visual Studio and Windows SDK
-"windows i686" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 195237029 202609L | dirs 14.52.37025 10.0.26100.0"
-"windows x86_64" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 195237029 202609L | dirs 14.52.37025 10.0.26100.0"
-"windows aarch64" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 195237029 202609L | dirs 14.52.37025 10.0.26100.0"
+"windows i686" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 202609L | dirs 14.52.37025 10.0.26100.0"
+"windows x86_64" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 202609L | dirs 14.52.37025 10.0.26100.0"
+"windows aarch64" = "clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1) | msvc 202609L | dirs 14.52.37025 10.0.26100.0"
 
 [toolchain.fetch.windows-x86_64]
 url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang%2Bllvm-22.1.8-x86_64-pc-windows-msvc.tar.xz"

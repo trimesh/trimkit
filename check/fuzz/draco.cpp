@@ -1,18 +1,20 @@
-// Any bytes decode as `trimkit.exchange.draco_decode` does (src/sandbox/draco.cpp):
-// refused, or faces that index real points and attributes of exactly one
-// tightly packed row a point, each id once, read only from values the buffer
-// holds (ASan sees any other read). A decode's reply (draco.hpp) reads back
+// Any bytes decode as `trimkit.exchange.draco_decode` does, by the same call
+// (src/sandbox/sandbox.cpp): draco in the sandbox's guest, its memory from the
+// allocation door. Refused, or faces that index real points and attributes of
+// exactly one tightly packed row a point, each id once. A crash in the guest,
+// RuntimeError to a caller, is a draco bug to patch, and fails here as an
+// exception nothing catches. A decode's reply (draco.hpp) reads back
 // to exactly the decode, and any bytes read as a reply, the input itself or
 // that reply with a byte changed, are refused or read as a mesh the decoder
 // could have sent: the host's reading (src/sandbox/draco.hpp), against a guest a
-// buffer has taken over. Draco asking for absurd amounts of memory is a decompression bomb,
-// not a bug (a valid buffer of a few bytes can decode to millions of faces,
-// and draco_decode has no size limit, as its docstring says), so `uv run
-// scripts fuzz` runs this with out-of-memory reports ignored.
+// buffer has taken over. A buffer of a few bytes can ask for any amount of
+// memory: past what the door has (TRIMKIT_MEMORY_LIMIT here), it is
+// std::bad_alloc, a caller's MemoryError, and a correct answer.
 #include "../../src/trimkit.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -76,14 +78,12 @@ void read_hostile(const std::uint8_t* data, std::size_t size) {
     }
 }
 
-}  // namespace
-
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
-    read_hostile(data, size);
+// a decode checked, its reply too
+void decode(const std::uint8_t* data, std::size_t size) {
     trimkit::DracoDecoded decoded;
-    trimkit::draco_decode_mesh(data, size, &decoded);
+    trimkit::sandbox_draco_decode(data, size, &decoded);
     if (!decoded.refusal.empty()) {
-        return 0;
+        return;
     }
     if (!is_mesh(decoded)) {
         __builtin_trap();
@@ -101,6 +101,17 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     if (size > 0 && !reply.empty()) {
         reply[data[0] % reply.size()] ^= static_cast<std::uint8_t>(size > 1 ? data[1] | 1 : 1);
         read_hostile(reply.data(), reply.size());
+    }
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+    read_hostile(data, size);
+    try {
+        decode(data, size);
+    } catch (const std::bad_alloc&) {
+        return 0;  // more memory than there is: refused
     }
     return 0;
 }

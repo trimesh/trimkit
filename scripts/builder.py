@@ -652,7 +652,8 @@ _PROBE = """
 _LIBRARIES = {
     "libstdc++": ("_GLIBCXX_RELEASE", "__GLIBCXX__"),
     "libc++": ("_LIBCPP_VERSION",),
-    "msvc": ("_MSC_FULL_VER", "_MSVC_STL_UPDATE"),  # the Visual C++ clang emulates, and its STL
+    # its STL alone: _MSC_FULL_VER is the build of cl.exe, which compiles nothing here
+    "msvc": ("_MSVC_STL_UPDATE",),
     "macos sdk": ("__MAC_OS_X_VERSION_MAX_ALLOWED",),
 }
 
@@ -1145,6 +1146,10 @@ def instrumentation(config: Config) -> Flags:
         # still steer the fuzzer, which covered as much in 30 s at 1.6 times
         # the inputs a second (svgpath) to 4 times (meshoptimizer_codec)
         flags += Flags(("-fno-sanitize-coverage=trace-cmp",))
+        # and the allocation door has 512 MB: an input that asks for more is
+        # refused, as it is anywhere that memory runs out, before libFuzzer's
+        # own limit (-rss_limit_mb, 4 GB) ends the process
+        flags += Flags((f"-DTRIMKIT_MEMORY_LIMIT={512 << 20}",))
     if "undefined" in config.sanitizers:
         flags += Flags((f"-fsanitize-ignorelist={config.build_dir / IGNORELIST}",))
     if "cfi" in config.sanitizers:
@@ -1392,6 +1397,10 @@ def plan(manifest: Manifest, target: Target) -> str:
                 programs.append((part.seeds, part.seeds, ()))
             linked = [archives[u.name] for u in part.upstreams if u.name in archives]
             linked += [unit_objects[part.name]] if part.name in unit_objects else []
+            if part.guest:
+                # called as the extension calls it: in the sandbox, its memory
+                # from the allocation door
+                linked += [unit_objects["sandbox"], unit_objects["allocator"], archives["wabt"]]
             values = [*common.compile, *ours.compile, *includes(part.upstreams), *defines(part.upstreams)]
             for program, source_name, extra in programs:
                 source = CHECK / "fuzz" / f"{source_name}.cpp"

@@ -21,6 +21,7 @@
 # npm publishes the same way, by its own trusted publisher once the first
 # upload by hand has made the package: for `@trimesh/trimkit` (its settings,
 # "Trusted Publisher") with workflow `release.yml` and environment `npm`.
+# Until that first upload there is no credential, and publishing to npm skips.
 # crates.io publishes once PyPI has, with the API token in the secret
 # `TRIMKIT_CRATES`. Limit the `npm` and `crates-io` environments to `main` too.
 # Actions are pinned to the commit of their release; `uv run scripts update`
@@ -279,10 +280,16 @@ jobs:
         with:
           name: npm
           path: npm
-      # a version npm already has is left as it is: the push didn't bump it
+      # npm trusts a publisher only for a package it already has, so without one
+      # there is no credential: skip. A version npm already has is left as it is:
+      # the push didn't bump it
       - run: |
-          packed=$(ls npm/trimesh-trimkit-*.tgz)
-          version=${packed#npm/trimesh-trimkit-}
+          if [ "$(curl -s -o /dev/null -w '%{http_code}' https://registry.npmjs.org/@trimesh%2ftrimkit)" = 404 ]; then
+            echo "::notice::npm has no @trimesh/trimkit, so no trusted publisher: skipped"
+            exit 0
+          fi
+          packed=$(ls ./npm/trimesh-trimkit-*.tgz) # npm reads a path without ./ as a GitHub repository
+          version=${packed#./npm/trimesh-trimkit-}
           version=${version%.tgz}
           if npm view "@trimesh/trimkit@$version" version > /dev/null 2>&1; then
             echo "npm has @trimesh/trimkit $version already"

@@ -628,16 +628,9 @@ def cmd_fuzz(args) -> None:
             "-rss_limit_mb=4096",
             "-print_final_stats=1",
         ]
-        if name == "draco":
-            # draco's memory blowups are decompression bombs, unbounded by design
-            # (draco_decode's Notes), not findings here
-            options += [f"-fork={CORES}", "-ignore_ooms=1"]
         report = harness(directory, corpus, findings, name, options)
         print(report, flush=True)
-        # libFuzzer's fork mode exits with its out-of-memory code, 71, when its
-        # last job ran out of memory, even with those ignored: a crash is 77
-        ignored_oom = name == "draco" and report.endswith(f"{name}: exit 71")
-        failed |= "exit " in report and not ignored_oom
+        failed |= "exit " in report
     # the pool's harness must fail on each bug planted for it
     failed |= not planted_bugs_fuzzed(args.root, corpus / "parallel")
     # the header-only harnesses again as 32-bit programs, over that corpus
@@ -776,6 +769,7 @@ def atheris(args) -> None:
         CHECK / "fuzz" / "atheris_bindings.py",
         f"-max_total_time={args.seconds}",
         "-timeout=20",
+        "-rss_limit_mb=4096",
         f"-artifact_prefix={findings}/",
         env={
             "LD_PRELOAD": f"{path}/asan_with_fuzzer.so",
@@ -3469,11 +3463,12 @@ def docker_cores(cores: int) -> list[str]:
 ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro", "site", "npm", "crate_test"}
 SANITIZED = {"asan", "tsan", "fuzz"}
 WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
-# what never reads the guest's C (src/sandbox/generated/), and `update`, which
-# builds it once it has vendored: every other command has it built first when
-# the sources have moved on from it (`guest`)
+# what never reads the guest's C (src/sandbox/generated/), `crate_test`, whose
+# .crate carries it, and `update`, which builds it once it has vendored: every
+# other command has it built first when the sources have moved on from it (`guest`)
 WITHOUT_GUEST = {
     "guest",
+    "crate_test",
     "site",
     "image",
     "lock",

@@ -126,6 +126,10 @@ static std::uint64_t available() {
         bytes = std::min<std::uint64_t>(status.available_commit, status.available_virtual);
     }
 #endif
+#if defined(TRIMKIT_MEMORY_LIMIT)
+    // the fuzzers' builds (scripts/builder.py), whose own limit ends the process
+    bytes = std::min<std::uint64_t>(bytes, TRIMKIT_MEMORY_LIMIT);
+#endif
     return std::min<std::uint64_t>(bytes, std::numeric_limits<std::size_t>::max());
 }
 
