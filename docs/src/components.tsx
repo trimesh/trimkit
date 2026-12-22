@@ -8,19 +8,19 @@ import "./site.scss";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import cpp from "highlight.js/lib/languages/cpp";
-import javascript from "highlight.js/lib/languages/javascript";
 import python from "highlight.js/lib/languages/python";
+import rust from "highlight.js/lib/languages/rust";
 import typescript from "highlight.js/lib/languages/typescript";
 import { marked } from "marked";
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import site from "./generated/site.json";
 
 hljs.registerLanguage("python", python);
 hljs.registerLanguage("typescript", typescript);
 hljs.registerLanguage("bash", bash);
 hljs.registerLanguage("cpp", cpp);
-hljs.registerLanguage("javascript", javascript);
+hljs.registerLanguage("rust", rust);
 
 const logo = new URL("./logo.svg", import.meta.url).href;
 type Entry = (typeof site.modules)[number]["entries"][number];
@@ -136,24 +136,38 @@ export function ApiEntry({ entry }: { entry: Entry }) {
   );
 }
 
-// source as a reader sees it: each `// #region boilerplate: what` folded shut under its name, the rest open
-export function Source({ code, language }: { code: string; language: string }) {
-  const parts = code.split(/^[ \t]*\/\/ #region ([^\n]*)\n([\s\S]*?)^[ \t]*\/\/ #endregion\n/m);
+// each language an example is written in: its tab, its highlighting, and how to get trimkit for it
+const LANGUAGES = [
+  ["py", "Python", "python", "pip install trimkit"],
+  ["ts", "TypeScript", "typescript", "npm install @trimesh/trimkit"],
+  ["rs", "Rust", "rust", "cargo add trimkit"],
+] as const;
+
+// examples/`name` in every language it is written in, each in full under its tab, after what it needs:
+// `needs` names what else a language's file imports, beside trimkit
+export function Sources({ name, needs = {} }: { name: string; needs?: { [extension: string]: string } }) {
+  const sources: { [file: string]: string } = site.sources;
+  const written = LANGUAGES.filter(([extension]) => `${name}.${extension}` in sources);
+  const [shown, setShown] = useState<string>(written[0][1]);
   return (
-    <>
-      {parts.map((part, i) =>
-        i % 3 === 0 ? (
-          part.trim() && <Code code={part.replace(/^\n+/, "")} language={language} />
-        ) : i % 3 === 2 ? (
-          <details class="fold">
-            <summary>
-              {parts[i - 1]} · {part.trimEnd().split("\n").length} lines
-            </summary>
-            <Code code={part} language={language} />
-          </details>
-        ) : null,
-      )}
-    </>
+    <Tabs
+      shown={shown}
+      onShow={setShown}
+      tabs={written.map(([extension, tab, language, install]) => [
+        tab,
+        () => (
+          <>
+            <Code code={[install, needs[extension]].filter(Boolean).join(" ")} language="bash" />
+            <h3>
+              <code>
+                examples/{name}.{extension}
+              </code>
+            </h3>
+            <Code code={sources[`${name}.${extension}`]} language={language} />
+          </>
+        ),
+      ])}
+    />
   );
 }
 

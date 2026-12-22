@@ -256,7 +256,7 @@ struct Instances {
 };
 
 // The arrays a query names its instances by, as a door (numpy.hpp,
-// src/wasm.cpp) found them, their dtype and shape checked and their values
+// src/door.cpp) found them, their dtype and shape checked and their values
 // not yet looked at: `index_rows` int64 and `matrix_rows` 4x4 float64
 // row-major, each read only when given
 struct InstanceArrays {
@@ -410,7 +410,7 @@ inline std::vector<std::uint32_t> read_draco_encode(std::vector<DracoAttributeIn
     return triangles;
 }
 
-// How a boxes argument of these `extents` reads (numpy.hpp, src/wasm.cpp).
+// How a boxes argument of these `extents` reads (numpy.hpp, src/door.cpp).
 // With the boxes' `dimension` it is queries: one, (2d,) flat as
 // (min..., max...) or (2, d) as two corners, or many, (q, 2d) or (q, 2, d),
 // told apart by the last extent as 2d is never d. With 0 it is a tree's own

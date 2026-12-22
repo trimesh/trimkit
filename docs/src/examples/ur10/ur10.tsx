@@ -1,70 +1,29 @@
-// The UR10 example: Python's plan, recorded, beside the same planner live on trimkit.wasm
+// The UR10 example: Python's plan, recorded
 import { render } from "preact";
 import { Markdown } from "../../components";
 import site from "../../generated/site.json";
-import { Example, type Cell } from "../example";
-import { mount, type Stats } from "./demo";
+import { Example } from "../example";
 
 const glb = new URL("../../../assets/ur10.glb", import.meta.url).href;
-
-// the planner's numbers, and the block's queries a second over the last half second
-function counter() {
-  let last = { queries: 0, at: performance.now() },
-    rate = 0;
-  return (s: Stats): Cell[] => {
-    const now = performance.now();
-    if (now - last.at > 500)
-      ((rate = ((s.queries - last.queries) * 1000) / (now - last.at)), (last = { queries: s.queries, at: now }));
-    const plan = s.plan,
-      checked = plan.checked == null || plan.checked === Infinity ? "clear" : `${(plan.checked * 1e3).toFixed(1)} mm`;
-    return [
-      ["plan", `${plan.ms.toFixed(0)} ms`, true],
-      ["evaluations", `${plan.evaluations}`],
-      ["pairs / s", `${((plan.evaluations * plan.pairs) / plan.ms / 1e3).toFixed(1)} M`, true],
-      ["dense check", checked],
-      ["block queries / s", rate.toFixed(0)],
-      ["contacts", `${s.contacts}`, s.contacts > 0],
-      ["status", s.status],
-    ];
-  };
-}
 
 render(
   <Example
     name="ur10"
-    live={{
-      mount: (canvas, report, recording) => {
-        const cells = counter();
-        return mount(canvas, (s) => report(cells(s)), recording);
-      },
-      hint: "drag the block or the start · orbit with the rest",
-      caption: (
-        <>
-          The planner and the block's physics in this page: <code>demo.ts</code> plays a plan and drops the block, and{" "}
-          <code>replan.ts</code> plans anew whenever it, or the start, moves. The fingers' path is bone where it is
-          clear and magenta where it comes within 25 mm.
-        </>
-      ),
-      sources: ["ur10/demo.ts", "ur10/replan.ts"],
-    }}
-    recorded={{
-      caption: (
-        <>
-          Recorded by trimesh's{" "}
-          <a href="https://github.com/mikedh/trimesh/tree/feat/pyg">
-            <code>feat/pyg</code>
-          </a>{" "}
-          branch: one <code>Animation</code> keying every link at each waypoint, then{" "}
-          <code>scene.export("ur10.glb")</code> and <code>scene.render("ur10.webp")</code>. The{" "}
-          <a href={glb} download="ur10.glb">
-            glTF
-          </a>{" "}
-          plays in three.js and Blender as it is.
-        </>
-      ),
-      source: "ur10.py",
-      install: "pip install trimkit robot_descriptions xacrodoc yourdfpy sympy scipy",
-    }}
+    caption={
+      <>
+        Recorded by trimesh's{" "}
+        <a href="https://github.com/mikedh/trimesh/tree/feat/pyg">
+          <code>feat/pyg</code>
+        </a>{" "}
+        branch: one <code>Animation</code> keying every link at each waypoint, then{" "}
+        <code>scene.export("ur10.glb")</code> and <code>scene.render("ur10.webp")</code>. The{" "}
+        <a href={glb} download="ur10.glb">
+          glTF
+        </a>{" "}
+        plays in three.js and Blender as it is.
+      </>
+    }
+    needs={{ py: "robot_descriptions xacrodoc yourdfpy sympy scipy" }}
   >
     <Markdown text={site.intros.ur10} />
     <p class="credit">

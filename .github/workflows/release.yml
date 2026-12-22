@@ -1,7 +1,9 @@
 # Publish `trimkit` to PyPI from every push to main: the sdist and one wheel
 # per platform, each built and tested by the same `uv run scripts <command>`
 # that runs locally, then uploaded as whatever version pyproject.toml names.
-# PyPI refuses a version twice, so a push that doesn't bump it uploads
+# With it the Rust crate `trimkit` to crates.io, tested on Linux, macOS and
+# Windows, and trimkit.wasm as the npm package `@trimesh/trimkit`. Each
+# registry refuses a version twice, so a push that doesn't bump it uploads
 # nothing. A push to a release/ branch does everything but the upload: the only
 # way to see macOS and Windows before main does. It lints rather than fuzzes:
 # every linter (`lint`, then `static`) before the sdist, and abi3audit with the
@@ -16,6 +18,11 @@
 # publisher" until the first upload creates the project): PyPI project
 # `trimkit`, owner `trimesh`, repository `trimkit`, workflow `release.yml`,
 # environment `pypi`. In GitHub, limit the `pypi` environment to `main`.
+# npm publishes the same way, by its own trusted publisher once the first
+# upload by hand has made the package: for `@trimesh/trimkit` (its settings,
+# "Trusted Publisher") with workflow `release.yml` and environment `npm`.
+# crates.io publishes once PyPI has, with the API token in the secret
+# `TRIMKIT_CRATES`. Limit the `npm` and `crates-io` environments to `main` too.
 # Actions are pinned to the commit of their release; `uv run scripts update`
 # moves them.
 name: release
@@ -137,6 +144,151 @@ jobs:
             ~/Library/Logs/DiagnosticReports/
             ${{ runner.temp }}/crash-dumps/
           if-no-files-found: ignore
+
+  # the Rust crate, assembled, packaged, linted and tested from its .crate in
+  # the image (`uv run scripts crate`), with the guest's C the wheels share
+  crate:
+    name: Rust crate
+    needs: guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: src/sandbox/generated
+      - run: uv run scripts crate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crate
+          path: build/docker/crate/trimkit/target/package/trimkit-*.crate
+
+  # the same .crate built and tested as a user's cargo would, outside the
+  # image: macOS with Xcode's clang, Windows with [toolchain]'s LLVM
+  crate-test:
+    name: Rust crate (${{ matrix.os }})
+    needs: crate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crate
+          path: build/crate
+      # the image's Rust, by the runner's rustup
+      - run: rustup toolchain install 1.98.1 --profile minimal
+      - run: uv run scripts crate_test
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+
+  # the npm package: trimkit.wasm built and tested in the image, then the
+  # TypeScript around it built, tested and packed on the runner's Node
+  npm:
+    name: npm package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - run: uv run scripts wasm
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.x"
+          package-manager-cache: false # nothing a release publishes comes from a cache
+      - run: uv run scripts npm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: build/npm/trimesh-trimkit-*.tgz
+
+  publish-crate:
+    name: publish to crates.io
+    needs: [crate, crate-test, publish] # after PyPI, and only if it published
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/trimkit
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crate
+          path: crate
+      # a version crates.io already has is left as it is: the push didn't bump it
+      - run: | # zizmor: ignore[use-trusted-publishing]
+          packaged=$(ls crate/trimkit-*.crate)
+          version=${packaged#crate/trimkit-}
+          version=${version%.crate}
+          if curl -sf -A "trimkit release.yml" "https://crates.io/api/v1/crates/trimkit/$version" > /dev/null; then
+            echo "crates.io has trimkit $version already"
+            exit 0
+          fi
+          mkdir unpacked
+          tar -xzf "$packaged" -C unpacked
+          cd "unpacked/trimkit-$version"
+          cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.TRIMKIT_CRATES }}
+
+  publish-npm:
+    name: publish to npm
+    needs: npm
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@trimesh/trimkit
+    permissions:
+      id-token: write # npm trusted publishing exchanges this token to upload, and signs its provenance
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.x"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false # nothing a release publishes comes from a cache
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm
+          path: npm
+      # a version npm already has is left as it is: the push didn't bump it
+      - run: |
+          packed=$(ls npm/trimesh-trimkit-*.tgz)
+          version=${packed#npm/trimesh-trimkit-}
+          version=${version%.tgz}
+          if npm view "@trimesh/trimkit@$version" version > /dev/null 2>&1; then
+            echo "npm has @trimesh/trimkit $version already"
+            exit 0
+          fi
+          npm publish --provenance --access public "$packed"
 
   publish:
     name: publish to PyPI

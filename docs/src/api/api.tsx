@@ -1,6 +1,6 @@
-// The reference: every public name as the stubs document it, then trimkit.wasm's exports
+// The reference: every public name as the stubs document it, then the C door TypeScript and Rust call
 import { render } from "preact";
-import { ApiEntry, Code, Layout, Markdown } from "../components";
+import { ApiEntry, Code, Layout, Markdown, Sources } from "../components";
 import site from "../generated/site.json";
 
 function Reference() {
@@ -21,17 +21,15 @@ function Reference() {
           ))}
         </>
       ))}
-      <h2>WebAssembly</h2>
+      <h2>TypeScript and Rust</h2>
       <p>
-        <code>trimkit.wasm</code> is the same library as one {(site.wasm_bytes / 1e6).toFixed(1)} MB module, for hosts
-        with no Python: the <a href="../">README</a> says where it runs and what it costs.
+        The same library from TypeScript, as <code>trimkit.wasm</code>, one {(site.wasm_bytes / 1e6).toFixed(1)} MB
+        WebAssembly module, and from Rust, compiled into the crate: each name is Python's, in camelCase in TypeScript.
+        The <a href="../">README</a> says where each runs and what it costs. The same few lines in each:
       </p>
+      <Sources name="boxes" />
       <p>
-        The whole thing, from Node: <code>examples/boxes.mjs</code>
-      </p>
-      <Code code={site.sources["boxes.mjs"]} language="javascript" />
-      <p>
-        What follows is <code>src/wasm.cpp</code>'s own description.
+        Both call trimkit's C door, <code>src/door.cpp</code>, whose own description follows.
       </p>
       <Markdown text={site.wasm.header} />
       {site.wasm.exports.map((e) => (

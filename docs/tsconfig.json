@@ -14,7 +14,8 @@
     "resolveJsonModule": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": { "@trimesh/trimkit": ["../build/npm/trimkit/dist/index.d.ts"] }
   },
   "include": ["src"]
 }

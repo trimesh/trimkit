@@ -1,4 +1,4 @@
-// wasm.hpp: platform.hpp for trimkit.wasm (src/wasm.cpp), wasm32-wasip1: one
+// wasm.hpp: platform.hpp for trimkit.wasm (src/door.cpp), wasm32-wasip1: one
 // thread and no OS, so every function is the trivial answer by platform.hpp's
 // names. The pool never starts a worker, a wait reached is a broken promise
 // (nothing else could wake it), and an exception is wasm's own.

@@ -1,0 +1,4 @@
+# our Rust as wide as our C++ (scripts/clang-format.yaml), and a struct or call
+# kept on one line wherever it fits
+max_width = 120
+use_small_heuristics = "Max"

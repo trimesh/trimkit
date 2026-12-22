@@ -14,26 +14,22 @@ render(
   <Example
     name="rays"
     live={{
-      mount: (canvas, report, recording) => mount(canvas, (s) => report(cells(s)), recording),
+      mount: (canvas, report) => mount(canvas, (s) => report(cells(s))),
       hint: "drag to orbit",
       caption: (
         <>
-          Every pixel's ray against 64 shapes, each spinning about its own axis: <code>demo.ts</code> calls{" "}
-          <code>RayScene.intersect</code> once a frame with the shapes where they are now, and shades each hit by its
-          face's normal.
+          Every pixel's ray against 64 shapes, each spinning about its own axis: the page runs{" "}
+          <code>examples/rays.ts</code>'s <code>render</code> in a worker every frame, one{" "}
+          <code>RayScene.intersect</code> call with the shapes where they are now.
         </>
       ),
-      sources: ["rays/demo.ts"],
     }}
-    recorded={{
-      caption: (
-        <>
-          <code>examples/rays.py</code> traces the same field one second in, at 960 by 540, on every core.
-        </>
-      ),
-      source: "rays.py",
-      install: "pip install trimkit trimesh pillow",
-    }}
+    caption={
+      <>
+        <code>examples/rays.py</code> traces the same field one second in, at 960 by 540, on every core.
+      </>
+    }
+    needs={{ py: "trimesh pillow", ts: "three" }}
   >
     <p>
       A <code>RayScene</code> builds each mesh's BVH once, and every query places its own instances: which mesh, and
@@ -46,7 +42,8 @@ render(
     </span>
     <p>
       <b>WASM</b> traces the field in this page, one ray per pixel, every frame. <b>Python</b> is{" "}
-      <code>examples/rays.py</code> as it ran.
+      <code>examples/rays.py</code> as it ran. The TypeScript and Rust make the same shapes with <code>contour</code>{" "}
+      rather than trimesh's primitives, so their face counts differ.
     </p>
   </Example>,
   document.getElementById("root")!,

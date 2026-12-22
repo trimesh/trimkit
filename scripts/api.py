@@ -28,7 +28,7 @@ from pathlib import Path
 from builder import ROOT, load, pyproject
 
 STUBS = ROOT / "src" / "trimkit"
-WASM = ROOT / "src" / "wasm.cpp"
+DOOR = ROOT / "src" / "door.cpp"
 DOCS = ROOT / "docs"
 # each example the docs record, by what they recorded of it (docs/record.py)
 EXAMPLES = {DOCS / "assets" / f"{name}.json": ROOT / "examples" / f"{name}.py" for name in ("ur10", "rays")}
@@ -257,23 +257,63 @@ def check() -> None:
     text = README.read_text()
     if updated(text) != text:
         sys.exit("README.md's generated tables are stale: run `uv run scripts generate`")
+    # an example the README quotes, after its link, is the file but its header comment
+    for match in re.finditer(r"\]\((examples/\w+\.(?:rs|ts))\):\n\n```\w+\n(.*?)```", text, re.S):
+        lines = (ROOT / match[1]).read_text().splitlines()
+        while lines[0].startswith("//"):
+            lines.pop(0)
+        if match[2].strip() != "\n".join(lines).strip():
+            sys.exit(f"README.md quotes {match[1]} as it isn't: copy it again")
 
 
-def wasm_exports() -> dict:
+def door_exports() -> dict:
     """
-    trimkit.wasm's contract and exports as src/wasm.cpp documents them: its
+    The C door's contract and exports as src/door.cpp documents them: its
     header comment after the line naming the file, and each export's C
     signature under the comment above it. An export with no comment fails.
     """
-    text = WASM.read_text()
+    text = DOOR.read_text()
     header = "\n".join(line[3:] for line in text.split("\n#include", 1)[0].splitlines()[1:])
     exports = []
-    for match in re.finditer(r"((?:^//[^\n]*\n)*)^TRIMKIT_WASM_EXPORT\((\w+)\)\s*([^{]*?)\s*\{", text, re.M):
+    for match in re.finditer(r"((?:^//[^\n]*\n)*)^TRIMKIT_EXPORT\((\w+)\)\s*([^{]*?)\s*\{", text, re.M):
         comment = [line[3:] for line in match[1].splitlines() if not line.startswith(("// --", "// NOLINT"))]
         if not comment:
-            raise ValueError(f"src/wasm.cpp: export {match[2]} has no comment above it")
+            raise ValueError(f"src/door.cpp: export {match[2]} has no comment above it")
         exports.append({"name": match[2], "signature": " ".join(match[3].split()), "doc": " ".join(comment)})
     return {"header": header, "exports": exports}
+
+
+def ffi_rs() -> str:
+    """
+    The Rust crate's src/ffi.rs: each door export declared as `door_exports()`
+    reads its C signature, with the crate's Descriptor for a
+    DoorArrayDescriptor and usize for a DoorHandle (each one an address wide)
+    """
+    rust = {
+        "const DoorArrayDescriptor*": "*const Descriptor",
+        "std::int32_t": "i32",
+        "std::uint32_t": "u32",
+        "std::size_t": "usize",
+        "DoorHandle": "usize",
+        "double": "f64",
+    }
+    lines = [
+        "// Written by `uv run scripts crate` from src/door.cpp: the C door's exports",
+        "use super::Descriptor;",
+        "",
+        'unsafe extern "C" {',
+    ]
+    # but the two a wasm host writes its arguments with: Rust passes its own memory
+    exports = [e for e in door_exports()["exports"] if e["name"] not in ("trimkit_alloc", "trimkit_free")]
+    for export in exports:
+        result, parameters = re.fullmatch(r"(.+?)\s*\w+\((.*)\)", export["signature"]).groups()
+        written = []
+        for parameter in filter(None, (p.strip() for p in parameters.split(","))):
+            kind, name = re.fullmatch(r"(.+?)\s*(\w+)", re.sub(r"\s*/\*.*?\*/", "", parameter)).groups()
+            written.append(f"{name}: {rust[kind]}")
+        returns = "" if result == "void" else f" -> {rust[result]}"
+        lines += [f"    /// {export['doc']}", f"    pub fn {export['name']}({', '.join(written)}){returns};"]
+    return "\n".join([*lines, "}", ""])
 
 
 def check_recorded() -> None:
@@ -291,7 +331,7 @@ def site(directory: Path, module: Path) -> None:
     the README's own words, each module's docstring up to its first section
     and its entries, trimkit.wasm's exports and size (`module`), and the
     sources the example pages show, and their docstrings as their pages'
-    words.
+    words. The example that runs live is beside it.
     """
     check_recorded()
     modules = [
@@ -305,9 +345,12 @@ def site(directory: Path, module: Path) -> None:
             ("trimkit.exchange", STUBS / "exchange.pyi", "exchange."),
         )
     ]
-    demos = DOCS / "src" / "examples"
-    shown = [*EXAMPLES.values(), ROOT / "examples" / "boxes.mjs"]
-    sources = {example.name: example.read_text() for example in shown}
+    # every example, each language's file of it, as the pages show them in full
+    sources = {
+        p.name: p.read_text()
+        for p in sorted((ROOT / "examples").glob("*.*"))
+        if p.suffix in (".py", ".ts", ".rs")
+    }
     # each example's docstring as written, but for its `# ` title line: the page has its own
     intros = {}
     for example in EXAMPLES.values():
@@ -315,17 +358,16 @@ def site(directory: Path, module: Path) -> None:
         if not title.startswith("# "):
             raise ValueError(f"{example.name}: its docstring doesn't start with a `# ` title")
         intros[example.stem] = words.strip()
-    # and the demos' code the example pages show
-    for name in ("rays/demo.ts", "ur10/demo.ts", "ur10/replan.ts"):
-        sources[name] = (demos / name).read_text()
     data = {
         "version": pyproject()["project"]["version"],
         "readme": README.read_text().split(OWN_WORDS)[0],
         "modules": modules,
-        "wasm": wasm_exports(),
+        "wasm": door_exports(),
         "wasm_bytes": module.stat().st_size,
         "sources": sources,
         "intros": intros,
     }
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "site.json").write_text(json.dumps(data, indent=1))
+    # and the example its page runs live, where the site's own packages are found
+    (directory / "rays.ts").write_text(sources["rays.ts"])

@@ -1,9 +1,8 @@
-// What every example page is: its words, then one figure with a `WASM` tab running it live on trimkit.wasm
-// beside a `Python` tab of what examples/*.py made, then the source of whichever shows
+// What every example page is: its words, then one figure of what examples/*.py made, beside a `WASM` tab
+// running it live on trimkit.wasm where there is one, then its source in every language it is written in
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { Code, Layout, Source, Tabs } from "../components";
-import site from "../generated/site.json";
+import { Layout, Sources, Tabs } from "../components";
 import ur10 from "url:../../assets/ur10.json";
 import rays from "url:../../assets/rays.json";
 
@@ -11,8 +10,7 @@ import rays from "url:../../assets/rays.json";
 export const EXAMPLES = {
   ur10: {
     title: "A UR10e, a cubby, and a block",
-    blurb:
-      "Motion planning as scipy on a B-spline, one batched collides call an evaluation. Live: drag the block and the arm plans again.",
+    blurb: "Motion planning as scipy on a B-spline, one batched collides call an evaluation, recorded as a glTF.",
     image: new URL("../../assets/ur10.webp", import.meta.url).href,
     recording: ur10,
   },
@@ -27,20 +25,10 @@ export const EXAMPLES = {
 
 export type Cell = [name: string, value: string, hot?: boolean];
 export interface Live {
-  // run the demo of `recording` in `canvas`, reporting through `report`, and answer how to pause it
-  mount: (
-    canvas: HTMLCanvasElement,
-    report: (cells: Cell[]) => void,
-    recording: any,
-  ) => Promise<(pause: boolean) => void>;
+  // run the demo in `canvas`, reporting through `report`, and answer how to pause it
+  mount: (canvas: HTMLCanvasElement, report: (cells: Cell[]) => void) => Promise<(pause: boolean) => void>;
   hint: string;
   caption: ComponentChildren;
-  sources: (keyof typeof site.sources)[];
-}
-export interface Recorded {
-  caption: ComponentChildren;
-  source: keyof typeof site.sources;
-  install: string;
 }
 
 // what Python made: its picture, and what it printed
@@ -71,8 +59,8 @@ function Running({
   const [cells, setCells] = useState<Cell[]>([]);
   const [failed, setFailed] = useState<string>();
   useEffect(() => {
-    recording
-      .then((data) => live.mount(canvas.current!, setCells, data))
+    live
+      .mount(canvas.current!, setCells)
       .then(onPause)
       .catch((error) => setFailed(String(error)));
   }, []);
@@ -107,52 +95,43 @@ function Running({
 export function Example(props: {
   name: keyof typeof EXAMPLES;
   children: ComponentChildren;
-  live: Live;
-  recorded: Recorded;
+  live?: Live;
+  // what Python's figure is
+  caption: ComponentChildren;
+  // what each language's file imports beside trimkit, by its extension
+  needs?: { [extension: string]: string };
 }) {
   const { title, blurb, image, recording: url } = EXAMPLES[props.name];
-  const { live, recorded } = props;
+  const { live } = props;
   // the recording, fetched once for both tabs
   const [recording] = useState(() => fetch(url).then((r) => r.json()));
-  const [tab, setTab] = useState("WASM");
-  const pause = useRef<(pause: boolean) => void>();
+  const [tab, setTab] = useState(live ? "WASM" : "Python");
+  const pause = useRef<(pause: boolean) => void>(undefined);
+  const recorded = () => <Output image={image} recording={recording} />;
   return (
     <Layout here={`examples/${props.name}/`}>
       <h1>{title}</h1>
       <p class="subtitle">{blurb}</p>
       {props.children}
       <figure class="wide">
-        <Tabs
-          shown={tab}
-          onShow={(name) => (setTab(name), pause.current?.(name !== "WASM"))}
-          tabs={[
-            [
-              "WASM",
-              () => <Running live={live} image={image} recording={recording} onPause={(p) => (pause.current = p)} />,
-            ],
-            ["Python", () => <Output image={image} recording={recording} />],
-          ]}
-        />
-        <figcaption>{tab === "WASM" ? live.caption : recorded.caption}</figcaption>
+        {live ? (
+          <Tabs
+            shown={tab}
+            onShow={(name) => (setTab(name), pause.current?.(name !== "WASM"))}
+            tabs={[
+              [
+                "WASM",
+                () => <Running live={live} image={image} recording={recording} onPause={(p) => (pause.current = p)} />,
+              ],
+              ["Python", recorded],
+            ]}
+          />
+        ) : (
+          recorded()
+        )}
+        <figcaption>{live && tab === "WASM" ? live.caption : props.caption}</figcaption>
       </figure>
-      {tab === "WASM" ? (
-        live.sources.map((name) => (
-          <>
-            <h3>
-              <code>{name}</code>
-            </h3>
-            <Source code={site.sources[name]} language="typescript" />
-          </>
-        ))
-      ) : (
-        <>
-          <h3>
-            <code>examples/{recorded.source}</code>
-          </h3>
-          <Code code={recorded.install} language="bash" />
-          <Code code={site.sources[recorded.source]} language="python" />
-        </>
-      )}
+      <Sources name={props.name} needs={props.needs} />
     </Layout>
   );
 }

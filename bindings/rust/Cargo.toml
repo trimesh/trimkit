@@ -1,0 +1,26 @@
+# The Rust crate `trimkit`: the library natively, through its C door
+# (src/door.cpp). Not built from here: `uv run scripts crate` assembles the
+# crate in build/docker/crate/trimkit/, with this file's version and license
+# stamped from pyproject.toml and trimkit.toml, the C++ it compiles, and the
+# lists build.rs reads, then packages and tests it.
+[package]
+name = "trimkit"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Thin bindings to stable, fast geometry code: rays, collisions, BVHs, decomposition, simplification and glTF compression"
+repository = "https://github.com/trimesh/trimkit"
+homepage = "https://trimesh.github.io/trimkit/"
+readme = "README.md"
+keywords = ["geometry", "mesh", "collision", "raytracing", "nalgebra"]
+categories = ["graphics", "science::geo", "game-development"]
+links = "trimkit"
+build = "build.rs"
+include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/units.rs", "/src/", "/cpp/", "/examples/", "/tests/", "/rustfmt.toml", "/README.md", "/LICENSE", "/licenses/"]
+
+[dependencies]
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = { version = "1.14", features = ["parallel"] }

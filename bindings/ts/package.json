@@ -1,0 +1,54 @@
+{
+  "name": "@trimesh/trimkit",
+  "version": "0.0.0",
+  "description": "Rays, collisions, BVHs, decomposition, simplification and glTF compression, as one WebAssembly module",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "licenses"
+  ],
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trimesh/trimkit.git",
+    "directory": "bindings/ts"
+  },
+  "homepage": "https://trimesh.github.io/trimkit/",
+  "keywords": [
+    "geometry",
+    "mesh",
+    "raytracing",
+    "collision",
+    "bvh",
+    "gltf",
+    "draco",
+    "meshopt",
+    "wasm",
+    "three"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p test",
+    "lint": "prettier --check src test examples",
+    "format": "prettier --config .prettierrc --write src test \"../../examples/*.ts\"",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.187.0",
+    "prettier": "^3.10.3",
+    "three": "^0.187.0",
+    "typescript": "^7.0.2"
+  }
+}

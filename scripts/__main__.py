@@ -203,7 +203,7 @@ def dev(root: Path) -> Build:
     The strict release-configuration build the tests, analyzers, stubs and
     wheel audit use, built once per run.
     """
-    return Build(root, "dev").install(PYTHON, strict=True)
+    return Build(root, "dev").install(PYTHON, strict=True, door=True)
 
 
 @functools.cache
@@ -218,7 +218,8 @@ def compile_commands(root: Path) -> list[Path]:
         build.venv / "bin" / "ninja", "-C", build.build_dir, "-t", "compdb", "compile", capture=True
     )
     (build.build_dir / "compile_commands.json").write_text(commands)
-    return [build.source / p.relative_to(ROOT) for p in MANIFEST.sources]
+    # with the C door, which the dev build compiles natively (Config.door)
+    return [build.source / p.relative_to(ROOT) for p in [*MANIFEST.sources, ROOT / "src" / "door.cpp"]]
 
 
 def no_aslr() -> list[str]:
@@ -910,12 +911,25 @@ def cpp_files() -> list[Path]:
 CLANG_FORMAT_STYLE = f"--style=file:{ROOT / 'scripts' / 'clang-format.yaml'}"
 
 
+# the Rust crate's style, which examples/ outside it is held to too
+RUSTFMT = ("--edition", "2024", "--config-path", str(ROOT / "bindings" / "rust" / "rustfmt.toml"))
+
+
+def rust_files() -> list[Path]:
+    return sorted(p for p in builder.tracked() if p.suffix == ".rs")
+
+
 def cmd_format(args) -> None:
     run(tool("clang-format"), CLANG_FORMAT_STYLE, "-i", *cpp_files())
+    run(tool("rustfmt"), *RUSTFMT, *rust_files())
 
 
 def cmd_clang_format(args) -> None:
     run(tool("clang-format"), CLANG_FORMAT_STYLE, "--dry-run", "-Werror", *cpp_files())
+
+
+def cmd_rustfmt(args) -> None:
+    run(tool("rustfmt"), *RUSTFMT, "--check", *rust_files())
 
 
 def cmd_ruff(args) -> None:
@@ -1117,7 +1131,7 @@ def check_door() -> None:
     # guest, whose malloc is its own memory's, which the door gives it
     # (src/sandbox/sandbox.cpp)
     every = [p for p in builder.tracked_under(ROOT / "src") if p.suffix in (".cpp", ".hpp")]
-    sources = [p for p in every if p.name not in ("numpy.hpp", "wasm.cpp", "allocator.cpp", "guest.cpp")]
+    sources = [p for p in every if p.name not in ("numpy.hpp", "door.cpp", "allocator.cpp", "guest.cpp")]
     found = [
         f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
         for path in sources
@@ -1172,16 +1186,20 @@ def check_door() -> None:
     if found:
         sys.exit("src/platform.hpp is only for parallel.hpp and Vulkan:\n  " + "\n  ".join(found))
     # WebAssembly is one more platform: platform.hpp is src/wasm.hpp there, and
-    # nothing else of ours but trimkit.wasm's door and the sandbox's guest,
-    # each built for it alone, asks which it is built for
-    wasm_aware = ("platform.hpp", "wasm.hpp", "wasm.cpp", "draco.hpp", "guest.cpp")
+    # nothing else of ours asks which it is built for but the sandbox's guest,
+    # built for it alone, draco.hpp's two ends, and the C door, which builds
+    # both ways and keeps what differs in its one host block
+    wasm_aware = ("platform.hpp", "wasm.hpp", "draco.hpp", "guest.cpp")
+    door = ROOT / "src" / "door.cpp"
     found = [
         f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
         for path in every
         for number, line in enumerate(path.read_text().splitlines(), 1)
-        if ("__wasm__" in line and path.name not in wasm_aware)
+        if ("__wasm__" in line and path.name not in wasm_aware and path != door)
         or (re.search(r'#\s*include\s*"[./]*wasm\.hpp"', line) and path.name != "platform.hpp")
     ]
+    if door.read_text().count("__wasm__") != 1:
+        found.append("src/door.cpp: one `#if defined(__wasm__)` host block, and no other")
     if found:
         sys.exit(
             "WebAssembly is src/platform.hpp's to tell apart, through src/wasm.hpp:\n  " + "\n  ".join(found)
@@ -1290,6 +1308,18 @@ def cmd_lint(args) -> None:
     builder.check()
     check_door()
     check_default_ints()
+    # an example is shown in full: nothing of it folded away as boilerplate
+    # (docs/src/components.tsx, Sources), so whatever isn't trimkit is cut
+    found = [
+        str(p.relative_to(ROOT))
+        for p in [
+            *builder.tracked_under(ROOT / "examples"),
+            *builder.tracked_under(ROOT / "docs" / "src" / "examples"),
+        ]
+        if "#region" in p.read_text(errors="replace")
+    ]
+    if found:
+        sys.exit("an example is shown in full, with no #region folded away:\n  " + "\n  ".join(found))
     # the README's generated tables, from the stubs and trimkit.toml in the tree
     api.check()
     api.check_recorded()
@@ -1299,7 +1329,15 @@ def cmd_lint(args) -> None:
     code_mutants("")
     # the lock matches pyproject.toml
     run(tool("uv"), "lock", "--check")
-    for command in (cmd_clang_format, cmd_ruff, cmd_actions, cmd_licenses, cmd_shader, cmd_cppcheck):
+    for command in (
+        cmd_clang_format,
+        cmd_rustfmt,
+        cmd_ruff,
+        cmd_actions,
+        cmd_licenses,
+        cmd_shader,
+        cmd_cppcheck,
+    ):
         command(args)
 
 
@@ -2900,6 +2938,43 @@ def cmd_static(args) -> None:
         command(args)
 
 
+def fetched_llvm(root: Path) -> dict | None:
+    """
+    Where [toolchain] fetches the compiler (Windows, which cibuildwheel and
+    `crate_test` build on this machine), the environment with that LLVM first
+    on PATH, fetched once per hash under `root`; elsewhere None.
+    """
+    here = builder.Platform.current()
+    pinned = MANIFEST.fetch.get(f"{here.os}-{here.machine}")
+    if pinned is None:
+        return None
+    llvm = root / "toolchain" / pinned["sha256"]
+    if not llvm.exists():
+        partial = llvm.with_name(llvm.name + ".partial")
+        fetch(pinned["url"], pinned["sha256"], partial)
+        partial.rename(llvm)
+    (tree,) = llvm.iterdir()
+    return {"PATH": os.pathsep.join([str(tree / "bin"), os.environ["PATH"]])}
+
+
+def cmd_crate_test(args) -> None:
+    # the packaged crate, as `crate` made it and release.yml downloads it to
+    # --root's crate/, built, tested and its examples run on this machine,
+    # outside the image: macOS with Xcode's clang, Windows with [toolchain]'s
+    (packaged,) = (args.root / "crate").glob("trimkit-*.crate")
+    unpacked = args.root / "crate" / "unpacked"
+    shutil.rmtree(unpacked, ignore_errors=True)
+    unpacked.mkdir(parents=True)
+    with tarfile.open(packaged) as archive:
+        archive.extractall(unpacked, filter="data")
+    (tested,) = unpacked.iterdir()
+    env = fetched_llvm(args.root)
+    cargo = tool("cargo")
+    run(cargo, "test", "--locked", cwd=tested, env=env)
+    for example in ("boxes", "rays"):
+        run(cargo, "run", "--locked", "--example", example, cwd=tested, env=env)
+
+
 def cmd_wheel(args) -> None:
     # cibuildwheel by hash from uv.lock, configured by pyproject.toml, on the
     # tracked files alone (its containers copy whatever directory they build)
@@ -2910,18 +2985,7 @@ def cmd_wheel(args) -> None:
     # as cryptography's) that not every image's platform has
     export(source / "requirements.txt", "build", "test")
     export(source / "audit.txt", "audit")
-    # where [toolchain] fetches the compiler (Windows, which cibuildwheel
-    # builds on this machine), that LLVM first on PATH, once per hash
-    here = builder.Platform.current()
-    env = None
-    if pinned := MANIFEST.fetch.get(f"{here.os}-{here.machine}"):
-        llvm = args.root / "toolchain" / pinned["sha256"]
-        if not llvm.exists():
-            partial = llvm.with_name(llvm.name + ".partial")
-            fetch(pinned["url"], pinned["sha256"], partial)
-            partial.rename(llvm)
-        (tree,) = llvm.iterdir()
-        env = {"PATH": os.pathsep.join([str(tree / "bin"), os.environ["PATH"]])}
+    env = fetched_llvm(args.root)
     run(
         tool("uv"),
         "run",
@@ -3131,7 +3195,7 @@ def guest(root: Path = ROOT) -> None:
 
 
 def cmd_wasm(args) -> None:
-    # trimkit.wasm (builder.WASM_COMPILE): every part and src/wasm.cpp compiled
+    # trimkit.wasm (builder.WASM_COMPILE): every part and src/door.cpp compiled
     # by the image's wasi-sdk into one module, under --root's wasm/
     clang = WASI_SDK / "bin" / "clang++"
     if not clang.exists():
@@ -3161,23 +3225,138 @@ def cmd_wasm(args) -> None:
     run(clang, *objects, *builder.WASM_LINK, "-o", partial, capture=True)
     os.replace(partial, module)
     print(f"{module}: {module.stat().st_size:,} bytes")
-    # and called through wasmtime beside the extension it is held to
+    # and called through wasmtime, and the dev build's native door through
+    # ctypes, beside the extension both are held to
     build = dev(args.root)
     test = CHECK / "wasm" / "test_wasm.py"
-    run(build.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", test, env={"TRIMKIT_WASM": str(module)})
+    door = build.build_dir / builder.Platform.current().shared_library("trimkit_door")
+    environment = {"TRIMKIT_WASM": str(module), "TRIMKIT_DOOR": str(door)}
+    run(build.python, "-m", "pytest", "-q", "-p", "no:cacheprovider", test, env=environment)
+
+
+def assemble_binding(language: str, package: Path, upstreams) -> list[Path]:
+    """
+    A binding's package, started afresh in `package`: the tracked files of
+    bindings/`language`, the examples written in it, our license and each of
+    `upstreams`' own. Answers the examples.
+    """
+    source = ROOT / "bindings" / language
+    suffix = {"rust": ".rs", "ts": ".ts"}[language]
+    examples = [p for p in builder.tracked_under(ROOT / "examples") if p.suffix == suffix]
+    copies = {p: p.relative_to(source) for p in builder.tracked_under(source)}
+    copies |= {p: Path("examples") / p.name for p in examples}
+    copies[ROOT / "LICENSE"] = Path("LICENSE")
+    for upstream in upstreams:
+        for license_file in licenses.license_files_of(upstream.name):
+            copies[license_file] = Path("licenses") / upstream.name / license_file.name
+    shutil.rmtree(package, ignore_errors=True)
+    for path, name in copies.items():
+        (package / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, package / name)
+    return [package / copies[p] for p in examples]
+
+
+def cmd_crate(args) -> None:
+    # the Rust crate (bindings/rust/): assembled under --root's crate/ with the C++ it
+    # compiles, the lists build.rs reads from the tables the wheels are built
+    # by (builder.crate_units) and the door's declarations (api.ffi_rs),
+    # packaged, and built, linted, tested and run from the .crate unpacked
+    version = builder.pyproject()["project"]["version"]
+    manifest = builder.load()
+    units = builder.door_units(manifest)
+    guest_upstreams = [u for part in manifest.parts.values() if part.guest for u in part.upstreams]
+    included = {u.name: u for unit in units for u in unit.upstreams} | {u.name: u for u in guest_upstreams}
+    crate = args.root / "crate" / "trimkit"
+    examples = assemble_binding("rust", crate, included.values())
+    toml = (crate / "Cargo.toml").read_text()
+    toml = toml.replace('version = "0.0.0"', f'version = "{version}"', 1)
+    toml = toml.replace(
+        'license = "MIT"', f"license = {json.dumps(licenses.expression(included.values()))}", 1
+    )
+    (crate / "Cargo.toml").write_text(toml)
+    lock = (crate / "Cargo.lock").read_text()
+    stamped = lock.replace('name = "trimkit"\nversion = "0.0.0"', f'name = "trimkit"\nversion = "{version}"')
+    assert stamped != lock, "bindings/rust/Cargo.lock has no trimkit 0.0.0"
+    (crate / "Cargo.lock").write_text(stamped)
+    (crate / "units.rs").write_text(builder.crate_units(manifest, version))
+    (crate / "src" / "ffi.rs").write_text(api.ffi_rs())
+    run(tool("rustfmt"), *RUSTFMT, crate / "units.rs", crate / "src" / "ffi.rs")
+
+    # the C++: each source, our headers, and every upstream it compiles with whole
+    cpp = crate / "cpp"
+    copied = {unit.source for unit in units}
+    copied |= {p for p in (ROOT / "src").rglob("*") if p.suffix in (".hpp", ".h")}
+    copied |= {
+        p for d in ("src/config", "src/sandbox/generated") for p in (ROOT / d).rglob("*") if p.is_file()
+    }
+    copied |= {p for name in included for p in (ROOT / "vendor" / name).rglob("*") if p.is_file()}
+    for source in sorted(copied):
+        target = cpp / source.relative_to(ROOT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+    # packaged as crates.io takes it, then everything from the .crate itself
+    cargo = tool("cargo")
+    run(cargo, "package", "--locked", "--allow-dirty", "--no-verify", cwd=crate)
+    packaged = crate / "target" / "package" / f"trimkit-{version}.crate"
+    size = packaged.stat().st_size
+    print(f"{packaged}: {size:,} bytes")
+    if size > 10 * 2**20:
+        sys.exit(f"{packaged} is over crates.io's 10 MiB")
+    unpacked = args.root / "crate" / "unpacked"
+    shutil.rmtree(unpacked, ignore_errors=True)
+    unpacked.mkdir(parents=True)
+    with tarfile.open(packaged) as archive:
+        archive.extractall(unpacked, filter="data")
+    tested = unpacked / f"trimkit-{version}"
+    run(cargo, "fmt", "--check", cwd=tested)
+    target = {"CARGO_TARGET_DIR": str(args.root / "crate" / "target")}
+    run(cargo, "clippy", "--locked", "--all-targets", "--", "-D", "warnings", cwd=tested, env=target)
+    run(cargo, "test", "--locked", cwd=tested, env=target)
+    for example in examples:
+        run(cargo, "run", "--locked", "--example", example.stem, cwd=tested, env=target)
+
+
+def cmd_npm(args) -> None:
+    # the npm package @trimesh/trimkit (bindings/ts/): assembled under --root's
+    # npm/ with the version and licenses stamped, compiled beside the
+    # trimkit.wasm `wasm` built and tested, tested itself, its examples run,
+    # and packed. On the host, as Node isn't in the image
+    module = args.root / "docker" / "wasm" / "trimkit.wasm"
+    if not module.is_file():
+        sys.exit(f"{module} is missing: run `uv run scripts wasm` first")
+    npm, node = tool("npm"), tool("node")
+    package = args.root / "npm" / "trimkit"
+    upstreams = builder.wasm_upstreams()
+    examples = assemble_binding("ts", package, upstreams)
+    run(npm, "ci", cwd=package)
+    run(npm, "run", "build", cwd=package)
+    shutil.copyfile(module, package / "dist" / "trimkit.wasm")
+    for script in ("typecheck", "lint", "test"):
+        run(npm, "run", script, cwd=package)
+    # each imports the package by its name, which Node finds around it
+    for example in examples:
+        run(node, example)
+    # what only building it needs isn't published
+    manifest = json.loads((package / "package.json").read_text())
+    del manifest["scripts"], manifest["devDependencies"]
+    manifest["version"] = builder.pyproject()["project"]["version"]
+    manifest["license"] = licenses.expression(upstreams)
+    (package / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    run(npm, "pack", "--pack-destination", package.parent, cwd=package)
 
 
 def cmd_site(args) -> None:
     # the docs site's inputs from the code (scripts/api.py, site): every name's
-    # docs, trimkit.wasm's exports and the examples, beside trimkit.wasm as
-    # `wasm` built it, in docs/src/generated/ for `npm run build` in docs/
+    # docs, trimkit.wasm's exports and size and the examples, in
+    # docs/src/generated/ for `npm run build` in docs/. The site's live
+    # examples load trimkit.wasm through the npm package (`npm`)
     module = args.root / "docker" / "wasm" / "trimkit.wasm"
     if not module.is_file():
         sys.exit(f"{module} is missing: run `uv run scripts wasm` first")
     generated = ROOT / "docs" / "src" / "generated"
     api.site(generated, module)
-    shutil.copyfile(module, generated / "trimkit.wasm")
-    print(f"wrote {generated.relative_to(ROOT)}: site.json and trimkit.wasm")
+    print(f"wrote {generated.relative_to(ROOT)}/site.json")
 
 
 def cmd_guest(args) -> None:
@@ -3287,7 +3466,7 @@ def docker_cores(cores: int) -> list[str]:
 # on the host: `check` dispatches stages that each enter the image, `lock`
 # needs only uv, `wheel` and `distro` run their own containers, `image`
 # builds it, and `outdated` only asks the upstreams
-ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro", "site"}
+ON_HOST = {"check", "lock", "wheel", "image", "outdated", "distro", "site", "npm", "crate_test"}
 SANITIZED = {"asan", "tsan", "fuzz"}
 WRITES_SOURCES = {"generate", "fetch", "patch", "update", "format", "guest"}
 # what never reads the guest's C (src/sandbox/generated/), and `update`, which
@@ -3395,9 +3574,12 @@ def main() -> None:
         "guest": "build the sandbox's guest as C in src/sandbox/generated/, as every command does first",
         "site": "the docs site's generated inputs, in docs/src/generated/ (after `wasm`)",
         "wasm": "build trimkit.wasm, the library as one WebAssembly module, and test it beside the extension",
+        "crate": "assemble the Rust crate, package it, and build, lint, test and run it from the package",
+        "npm": "build, test and pack the npm package around trimkit.wasm (after `wasm`), on the host",
+        "crate_test": "test the .crate in build/crate/ (from release.yml) and run its examples, on the host",
         "patch": "write vendor/patches/ from the //// TRIMKIT PATCH blocks in vendor/",
         "update": "move every upstream and dependency to its newest",
-        "format": "format our C++ with the pinned clang-format",
+        "format": "format our C++ with the pinned clang-format, and our Rust with rustfmt",
         "wheel": "this platform's release wheels",
     }
     sub = parser.add_subparsers(dest="command", required=True, metavar="{" + ",".join(documented) + "}")

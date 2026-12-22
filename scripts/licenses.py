@@ -6,6 +6,10 @@ wheel, and `check` (`uv run scripts static`) verifies that:
 - every license is permissive (the ALLOWED list): the package stays ~MIT
 - every vendored upstream ships its license file in the wheel
 
+The Rust crate (`scripts crate`) and the npm package (`scripts npm`) take
+their `expression` and license files from the same upstreams, the subset
+each compiles in, so this check covers them too.
+
 Standard library only, and nothing read from the environment.
 """
 
@@ -13,6 +17,7 @@ import hashlib
 import json
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from builder import ROOT, Upstream, load, pyproject
@@ -39,12 +44,15 @@ def upstreams() -> dict[str, Upstream]:
     return load().upstreams
 
 
-def expression() -> str:
+def expression(included: Iterable[Upstream] | None = None) -> str:
     """
-    The license of what a wheel contains, for pyproject.toml's `license`: our
-    MIT, and every upstream compiled in, each one's choices in parentheses.
+    The license of what a package contains: our MIT, and every upstream
+    compiled in, each one's choices in parentheses. A wheel's, for
+    pyproject.toml's `license`, has every upstream; the Rust crate's and the
+    npm package's name theirs in `included`.
     """
-    others = sorted({u.spdx for u in upstreams().values()} - {OWN})
+    chosen = upstreams().values() if included is None else included
+    others = sorted({u.spdx for u in chosen} - {OWN})
     return " AND ".join([OWN, *(f"({e})" if " OR " in e else e for e in others)])
 
 

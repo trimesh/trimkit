@@ -289,11 +289,70 @@ Three things have held on every machine measured:
 - "Every crossing" queries need big batches to win. The card works through one ray's crossings in order, so a small batch of long rays is slower on the card than on the CPU, and a large batch is faster.
 - The answers match. The bench checks the card's answers against the CPU's before it times anything.
 
+### Rust
+
+```
+cargo add trimkit
+```
+
+The crate builds the same C++ into your program, and runs it on every core, as the Python module does. Points, vectors and matrices are nalgebra's (re-exported as `trimkit::nalgebra`) and faces are `[usize; 3]`. Each function and class has the Python name, and checks its arguments with the same code, so errors say the same things. [`examples/boxes.rs`](examples/boxes.rs):
+
+```rust
+use trimkit::Boxes;
+use trimkit::nalgebra::Point2;
+
+fn main() -> trimkit::Result<()> {
+    // two 2D boxes, each its lowest then its highest corner, built into a tree once
+    let tree =
+        Boxes::new(&[[Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)], [Point2::new(2.0, 2.0), Point2::new(3.0, 3.0)]])?;
+    let overlapping = tree.intersection(&[Point2::new(0.5, 0.5), Point2::new(2.5, 2.5)])?;
+    // a point is a box with no size
+    let point = Point2::new(3.5, 3.0);
+    let nearest = tree.nearest(&[point, point], 1)?;
+    println!("overlapping {overlapping:?}, nearest {} at {}", nearest[0].index, nearest[0].distance);
+    Ok(())
+}
+```
+
+Building it needs clang 19 to 22, or Xcode's clang 16 to 17 on macOS. Name a different one in `CXX` and `CC`. Scenes and trees are `Send` and `Sync`: threads can share one, since each query names its own instances. Some things are different from the Python module:
+
+| in the Python module | in the crate |
+|---|---|
+| built with link-time and profile-guided optimization | built with `-O3` by cargo, which is usually a little slower |
+| `use_gpu=True` can trace on a GPU | there is no GPU option |
+| compression functions take lists | each call takes one buffer |
+| answers are numpy arrays, a column for each field | answers are `Vec`s, of structs where a row has several fields, such as `RayHit` and `CollisionContact`, and `None` where Python has -1 |
+| `collides(return_distance=True)` | `contacts`, so each answers one type |
+
+A call does some of its work on the thread that called it. The deepest calls, `decompose` and `parametrize`, want about 2 MB of stack, which the main thread and `std::thread`'s default both have. The crate links meshoptimizer's C functions (`meshopt_*`) into your program, so a program that also links its own copy of meshoptimizer, such as through the `meshopt` crate, may get duplicate symbols.
+
+### TypeScript
+
+```
+npm install @trimesh/trimkit
+```
+
+The npm package is `trimkit.wasm` with a typed wrapper around it, for browsers, bundlers and Node. Arrays are flat, as three.js keeps them: coordinates are any array of numbers, indices any array of integers, and matrices are column-major like three.js's `Matrix4.elements` (or are `Matrix4`s). Answers are `Float64Array`s, and `Uint32Array`s for indices. Names are Python's, in camelCase. [`examples/boxes.ts`](examples/boxes.ts):
+
+```ts
+import { Boxes, load } from "@trimesh/trimkit";
+
+await load();
+// two 2D boxes, each its lowest then its highest corner, built into a tree once
+using tree = new Boxes([0, 0, 1, 1, 2, 2, 3, 3], 2);
+const overlapping = tree.intersection([0.5, 0.5, 2.5, 2.5]);
+// a point is a box with no size
+const nearest = tree.nearest([3.5, 3, 3.5, 3]);
+console.log(`overlapping [${overlapping.join(", ")}], nearest ${nearest.boxes[0]} at ${nearest.distances[0]}`);
+```
+
+`load()` fetches the module, or reads it from disk in Node. Scenes and trees hold memory inside the module until they are dropped: `using` drops them at the end of a block, and `drop()` drops them at once. The [rays example](https://trimesh.github.io/trimkit/examples/rays/) runs [`examples/rays.ts`](examples/rays.ts) live in the page.
+
 ### WebAssembly
 
-trimkit also builds as `trimkit.wasm`, a single 2 MB WebAssembly file. It runs anywhere WebAssembly does: in a web browser, in Node, or inside a Rust or Go program through a runtime like wasmtime, with no Python or numpy needed. It is built from the same C++ code as the Python package, so it checks arguments the same way and almost always gives the exact same answers. The tradeoff is speed. WebAssembly here runs on one thread, so on a computer with many cores it is often about 10 times slower than the Python package, which uses every core. Core for core, the two are close. The [examples](https://trimesh.github.io/trimkit/examples/) run live in your browser on it.
+`trimkit.wasm` is a single 2 MB WebAssembly file. It runs anywhere WebAssembly does, with no Python or numpy needed. It is built from the same C++ code as the Python package, so it checks arguments the same way and almost always gives the exact same answers. The tradeoff is speed. WebAssembly here runs on one thread, so on a computer with many cores it is often 10 or more times slower than the Python package, which uses every core: 14 times slower tracing the rays example on all 32 threads of an i9-14900K. Core for core it is 1.0 to 1.7 times slower: the table below, and 1.7 times for those rays in Node.
 
-`uv run scripts wasm` builds `trimkit.wasm` into `build/docker/wasm/` and then tests it. A host calls it with plain numbers and memory addresses. Each array argument is its bytes plus a 28-byte descriptor (`WasmArrayDescriptor`) that gives the dtype and shape, the same facts numpy keeps for an array. The host writes both into the module's memory, then calls a function. [`examples/boxes.mjs`](examples/boxes.mjs) does all of it, and the comment at the top of `src/wasm.cpp` is the full contract. In short:
+`uv run scripts wasm` builds it into `build/docker/wasm/` and tests it. Another host, such as wasmtime from Go, calls it with plain numbers and memory addresses. Each array argument is its bytes plus a 28-byte descriptor (`DoorArrayDescriptor`) that gives the dtype and shape, the same facts numpy keeps for an array. The host writes both into the module's memory, then calls a function. The comment at the top of `src/door.cpp` is the full contract, and the TypeScript package's `bindings/ts/src/door.ts` is a whole host in about 200 lines. In short:
 
 | step | call |
 |---|---|
@@ -303,19 +362,19 @@ trimkit also builds as `trimkit.wasm`, a single 2 MB WebAssembly file. It runs a
 | read an error | the call returns a negative number, and the reply is one array holding the reason as text |
 | free an object | scenes and trees are numbered handles: `trimkit_drop(handle)` |
 
-The arguments are checked exactly as the Python module checks them, by the same code, and errors name them the same way. Some things are different:
+The Rust crate calls the same functions natively, with 56-byte descriptors on 64-bit machines. Some things are different from the Python module:
 
 | in the Python module | in trimkit.wasm |
 |---|---|
-| an array of a close dtype is converted, with a warning | it must be exactly the documented dtype |
+| an array of a close dtype is converted, with a warning | it must be exactly the documented dtype (the TypeScript package converts) |
 | a call uses every core | a call uses one thread |
 | `use_gpu=True` can trace on a GPU | there is no GPU, so the CPU always answers |
 | draco runs in its own sandbox | draco runs directly, since the whole module is already a sandbox to its host. Decode untrusted files in an instance of their own |
 | compression functions take lists | each call takes one buffer |
 
-Most answers are the same bytes as the Python module's. The tests (`check/wasm/test_wasm.py`) call every function both ways and compare, and the ray and box answers must also match `golden.json`. There are two exceptions. `parametrize` works in 32-bit floats, so its texture coordinates can differ in the last bit. `decompose` can pick a different hull where two are equally good, because that choice follows the C++ standard library. The module uses libc++, the same library as macOS, and the Linux wheels use libstdc++.
+Most answers are the same bytes as the Python module's. The tests (`check/wasm/test_wasm.py`) call every function through the module and through the native door, and compare both with the Python module. The ray and box answers must also match `golden.json`. There are two exceptions. `parametrize` works in 32-bit floats, so its texture coordinates can differ in the last bit. `decompose` can pick a different hull where two are equally good, because that choice follows the C++ standard library. The module uses libc++, the same library as macOS, and the Linux wheels use libstdc++.
 
-The host must support WebAssembly's exception handling, which carries errors out of the library. It has been tested in wasmtime 51 (with exceptions turned on) and in Node 24. The module imports eleven small WASI functions, such as the clock. A host can give it stubs that do nothing.
+The host must support WebAssembly's exception handling, which carries errors out of the library: Chrome 137, Firefox 131, Safari 18.4, Node 24, or wasmtime 51 with exceptions turned on. The module imports eleven small WASI functions, such as the clock. A host can give it stubs that do nothing.
 
 Speed, on one thread of an i9-14900K, against the Python module held to one thread too (`trimkit._schedule(-1)`), on 2026-12-01. The module's times include copying the arguments in and the answers out through wasmtime.
 
@@ -375,7 +434,7 @@ planned in 31 ms: 27 L-BFGS-B evaluations of 14,342 pairs each, aiming for 27.5 
 then twenty times as many waypoints checked clear
 ```
 
-The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/trimesh/tree/feat/pyg) branch: one `Animation` keying each link at every waypoint, then `scene.export("ur10.glb")` and `scene.render("ur10.webp")` (`docs/record.py`). The same planner also runs in the browser on trimkit.wasm, where you can drag the block and watch the arm plan again: [trimesh.github.io/trimkit/examples/ur10](https://trimesh.github.io/trimkit/examples/ur10/).
+The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/trimesh/tree/feat/pyg) branch: one `Animation` keying each link at every waypoint, then `scene.export("ur10.glb")` and `scene.render("ur10.webp")` (`docs/record.py`).
 
 ### Example: rays
 
@@ -387,7 +446,7 @@ The animation was recorded by trimesh's [`feat/pyg`](https://github.com/mikedh/t
 518,400 rays against 64 instances of 3,340 faces in 14.0 ms: 37.0 M rays/s
 ```
 
-The same field spins live in the browser on trimkit.wasm: [trimesh.github.io/trimkit/examples/rays](https://trimesh.github.io/trimkit/examples/rays/).
+The same field, in [TypeScript](examples/rays.ts) and [Rust](examples/rays.rs), makes its shapes with `contour` rather than trimesh. The TypeScript spins live in the browser on trimkit.wasm: [trimesh.github.io/trimkit/examples/rays](https://trimesh.github.io/trimkit/examples/rays/).
 
 ### Installed size
 

@@ -31,8 +31,9 @@ PACKAGE_FILES = ("*.pyi", "py.typed")
 # where wheels build unless `build-dir` says otherwise
 DEFAULT_BUILD_DIR = ROOT / "build" / "wheel"
 # left out of sdists: CI configuration, meaningless outside the repository,
-# build output, and the docs site with its recorded assets
-NOT_SHIPPED = (".github", "build", "docs")
+# build output, the docs site with its recorded assets, and the Rust and
+# TypeScript packages
+NOT_SHIPPED = (".github", "bindings", "build", "docs")
 # every archive entry gets this time, so the same inputs give the same bytes
 EPOCH = (1980, 1, 1, 0, 0, 0)
 

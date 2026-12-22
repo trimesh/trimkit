@@ -17,28 +17,34 @@
     "prebuild": "npm run site",
     "build": "parcel build --no-source-maps",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/examples/ur10/replan.test.ts",
     "format": "prettier --write .",
     "lint": "prettier --check ."
   },
-  "browserslist": "defaults",
+  "browserslist": [
+    "chrome >= 137",
+    "firefox >= 131",
+    "safari >= 18.4"
+  ],
+  "alias": {
+    "@trimesh/trimkit": "../build/npm/trimkit/dist/index.js"
+  },
   "@parcel/resolver-default": {
     "packageExports": true
   },
   "dependencies": {
-    "@fontsource-variable/source-serif-4": "^5.3.1",
-    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@fontsource-variable/source-serif-4": "^5.3.2",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
     "highlight.js": "^11.12.0",
-    "marked": "^16.4.2",
-    "preact": "^10.29.7",
+    "marked": "^18.4.1",
+    "preact": "^11.3.0",
     "three": "^0.187.0"
   },
   "devDependencies": {
     "@parcel/transformer-sass": "^2.16.4",
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.6.12",
     "@types/three": "^0.187.0",
     "parcel": "^2.16.4",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.3",
     "typescript": "^7.0.2"
   }
 }

@@ -277,6 +277,108 @@ def load() -> Manifest:
     )
 
 
+# -- the C door, natively -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DoorUnit:
+    """
+    One source the native C door (src/door.cpp) compiles: vendored, and so
+    quiet, or ours; with the include directories and defines of `upstreams`,
+    the first its own for a vendored one.
+    """
+
+    source: Path
+    vendored: bool
+    upstreams: tuple[Upstream, ...]
+
+
+def door_units(manifest: Manifest) -> list[DoorUnit]:
+    """
+    Everything the native door is built from, the door itself last: every
+    upstream the module links but the binding's own (nanobind, robin_map),
+    each part's unit but a guest's (in the sandbox's C instead) and the
+    allocator's (a host's allocations are its own), and the door with the
+    headers of the parts it includes. What `plan()` links as libtrimkit_door
+    and what the Rust crate compiles (`uv run scripts crate`)
+    """
+    python_only = {u.name for u in manifest.extension_upstreams}
+    units = [
+        DoorUnit(source, True, (upstream, *(manifest.upstreams[r] for r in upstream.requires)))
+        for upstream in manifest.linked_in
+        if upstream.name not in python_only
+        for source in upstream.compiled
+    ]
+    units += [
+        DoorUnit(part.source, False, part.upstreams)
+        for part in manifest.parts.values()
+        if part.source is not None and not part.guest and part.name != "allocator"
+    ]
+    headers = tuple(u for part in manifest.parts.values() if part.source is None for u in part.upstreams)
+    return [*units, DoorUnit(ROOT / "src" / "door.cpp", False, headers)]
+
+
+def crate_units(manifest: Manifest, version: str) -> str:
+    """
+    units.rs, which the Rust crate's build.rs includes: `door_units()`, every
+    path under the crate's cpp/, and each target's flags as `plan()` gives a
+    release build's, less what cargo and cc decide themselves: the target,
+    macOS's oldest version, the C runtime, and link-time optimization, whose
+    bitcode rustc's linker can't read.
+    """
+
+    def rust(value: str) -> str:
+        assert value.isascii(), value
+        return json.dumps(value)
+
+    def strings(values) -> str:
+        return "&[" + ", ".join(rust(v) for v in values) + "]"
+
+    def under_crate(path) -> str:
+        return "cpp/" + (ROOT / path).relative_to(ROOT).as_posix()
+
+    lines = [
+        "// Written by `uv run scripts crate` from scripts/builder.py: what build.rs compiles",
+        f"const LLVM: (u32, u32) = {tuple(manifest.llvm)};",
+        f"const APPLE_CLANG: (u32, u32) = {tuple(manifest.apple_clang)};",
+        f"const VERSION_DEFINE: &str = {rust(f'-DTRIMKIT_VERSION="{version}"')};",
+        "const UNITS: &[Unit] = &[",
+    ]
+    for unit in door_units(manifest):
+        includes = [under_crate(d) for u in unit.upstreams for d in u.include]
+        defines = [name for u in unit.upstreams for name in u.defines]
+        c = "true" if unit.source.suffix == ".c" else "false"
+        lines.append(
+            f"    Unit {{ source: {rust(under_crate(unit.source))}, c: {c}, "
+            f"includes: {strings(includes)}, defines: {strings(defines)} }},"
+        )
+    lines += [
+        "];",
+        "",
+        "fn platform_flags(os: &str, arch: &str) -> &'static [&'static str] {",
+        "    match (os, arch) {",
+    ]
+    decided = ("--target=", "-mmacosx-version-min=", "-fms-runtime-lib=")
+    # every other unix builds as Linux does, so its arms come last, as `_`
+    for os in ("macos", "windows", "linux"):
+        for machine, arch in (
+            ("x86_64", '"x86_64"'),
+            ("aarch64", '"aarch64"'),
+            ("i686", '"x86"'),
+            ("other", "_"),
+        ):
+            made = (
+                language(Platform(os, machine))
+                + OPTIMIZE[False]
+                + HARDENING[os]
+                + (HARDENING_X86[os] if machine == "x86_64" else NONE)
+                + (HARDENING_ARM64[os] if machine == "aarch64" else NONE)
+            )
+            flags = [f for f in made.compile if not f.startswith(decided)]
+            lines.append(f"        ({rust(os) if os != 'linux' else '_'}, {arch}) => {strings(flags)},")
+    return "\n".join([*lines, "    }", "}", ""])
+
+
 # -- the sandbox's guest ----------------------------------------------------------
 #
 # How `uv run scripts guest` makes src/sandbox/generated/ (src/sandbox/draco.hpp),
@@ -316,7 +418,7 @@ GUEST_WASM2C = ("--module-name=guest",)
 # The library as one WebAssembly module, for hosts with no Python (wasmtime,
 # a browser): `uv run scripts wasm` builds it with the guest's toolchain and
 # flags, every part compiled in natively (draco too: the module is itself
-# the sandbox), and src/wasm.cpp as its one door in place of trimkit.cpp and
+# the sandbox), and src/door.cpp as its one door in place of trimkit.cpp and
 # numpy.hpp. Its C++ exceptions are wasm's own, caught at every export, so a
 # refusal leaves the instance usable: the standard encoding (exnref), which
 # wasi-sdk's libc++ is built with, not clang's default legacy one. No LTO,
@@ -327,7 +429,7 @@ WASM_COMPILE = (
     "-mllvm",
     "-wasm-use-legacy-eh=false",
 )
-# a reactor whose exports are src/wasm.cpp's, with its unwinder, and a stack
+# a reactor whose exports are src/door.cpp's, with its unwinder, and a stack
 # as big as a pool worker's (parallel.hpp, WORKER_STACK): the parts recurse
 # as deep here
 WASM_LINK = (
@@ -348,7 +450,7 @@ def wasm_parts() -> list[Part]:
 def wasm_sources() -> list[Path]:
     # ours compiled into trimkit.wasm: each part's unit and the door
     units = [part.source for part in wasm_parts() if part.source is not None]
-    return [*units, ROOT / "src" / "wasm.cpp"]
+    return [*units, ROOT / "src" / "door.cpp"]
 
 
 def wasm_upstreams() -> list[Upstream]:
@@ -451,6 +553,9 @@ class Platform:
 
     def executable(self, name: str) -> str:
         return f"{name}.exe" if self.os == "windows" else name
+
+    def shared_library(self, name: str) -> str:
+        return {"windows": f"{name}.dll", "macos": f"lib{name}.dylib"}.get(self.os, f"lib{name}.so")
 
 
 @dataclass(frozen=True)
@@ -702,6 +807,9 @@ class Config:
     # build against the system's copy rather than vendor/'s
     debug: bool = False
     system: str = ""
+    # also the C door (src/door.cpp) natively, as one shared library of every
+    # part, which the tests call (check/wasm/test_wasm.py): the dev build's
+    door: bool = False
 
     def __post_init__(self):
         if self.pgo not in ("", "generate", "use"):
@@ -1214,6 +1322,7 @@ def plan(manifest: Manifest, target: Target) -> str:
         f"{u.name} (system)" if u.name in target.system else u.described for u in manifest.compiled_in
     )
     ours_values = [*common.compile, *ours.compile, *abi.compile, *system_python]
+    version = f'-DTRIMKIT_VERSION="{pyproject()["project"]["version"]}"'
     module = ROOT / "src" / f"{EXTENSION}.cpp"
     # a part with no unit of its own is a header the module includes, with
     # its upstreams' headers and defines
@@ -1228,7 +1337,7 @@ def plan(manifest: Manifest, target: Target) -> str:
                 *includes(tuple(headers_only)),
                 *defines(tuple(headers_only)),
                 f'-DTRIMKIT_UPSTREAM="{described}"',
-                f'-DTRIMKIT_VERSION="{pyproject()["project"]["version"]}"',
+                version,
             ],
         )
     ]
@@ -1255,6 +1364,20 @@ def plan(manifest: Manifest, target: Target) -> str:
         *(MUSL_RUNTIME.link if platform.musl else ()),
     ]
     built = [edge("link", extension_file(python), [*objects, runtime_object, *linked], link)]
+
+    # the C door natively (door_units): the same objects and archives, the
+    # door in place of the module, the nanobind runtime and the allocator,
+    # exporting only its trimkit_* functions
+    if config.door:
+        units = door_units(manifest)
+        door = units[-1]
+        door_values = [*common.compile, *ours.compile, *includes(door.upstreams), *defines(door.upstreams)]
+        door_objects = [edge("compile", object_for(door.source), [str(door.source)], [*door_values, version])]
+        door_objects += [object_for(u.source) for u in units[:-1] if not u.vendored]
+        vendored = {u.upstreams[0].name for u in units if u.vendored}
+        door_objects += [archives[name] for name in archives if name in vendored]
+        door_link = ["-shared", *common.link, *stripped.link, *(MUSL_RUNTIME.link if platform.musl else ())]
+        built.append(edge("link", platform.shared_library("trimkit_door"), door_objects, door_link))
 
     # fuzz builds: the libFuzzer harnesses and the seed writers, plain programs
     if config.fuzz:
@@ -1351,7 +1474,8 @@ def check() -> None:
     # from the system too, with none of its vendored copy left on a command line
     system = {name: Path("/usr/include") for name, u in manifest.upstreams.items() if u.system}
     count = 0
-    for os in ("linux", "macos", "windows"):
+    # every other unix builds as Linux does, so its arms come last, as `_`
+    for os in ("macos", "windows", "linux"):
         for machine in (
             ("x86_64", "aarch64", "i686", "s390x") if os == "linux" else ("x86_64", "aarch64", "i686")
         ):

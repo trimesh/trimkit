@@ -53,6 +53,25 @@ RUN case "$(uname -m)" in \
     && tar -xzf /tmp/wabt.tar.gz -C /opt/wabt --strip-components=1 \
     && rm /tmp/sdk.tar.gz /tmp/wabt.tar.gz
 
+# Rust's standalone release (rustc, cargo, the standard library, clippy and
+# rustfmt), which only `crate` runs: it builds and tests the Rust crate. Not
+# Debian's rustc, which is older than nalgebra, whose types the crate's API
+# takes, requires. By its sha256, for the machine the image is built on;
+# cargo's downloads go under the writable build/docker
+RUN case "$(uname -m)" in \
+        x86_64) rust_sha=24ba1338a2d35c5a3247936546429e163fa674d726102af18bdf624582c57aea ;; \
+        aarch64) rust_sha=f00ba576645cef658e1deed96fab8f707958e9d58808b16343448b5d1c4f7407 ;; \
+        *) echo "no Rust release for $(uname -m)"; exit 1 ;; \
+    esac \
+    && rust="rust-1.98.1-$(uname -m)-unknown-linux-gnu" \
+    && curl -fsSL -o /tmp/rust.tar.gz "https://static.rust-lang.org/dist/$rust.tar.gz" \
+    && printf '%s  %s\n' "$rust_sha" /tmp/rust.tar.gz | sha256sum -c \
+    && tar -xzf /tmp/rust.tar.gz -C /tmp \
+    && "/tmp/$rust/install.sh" --prefix=/opt/rust --disable-ldconfig \
+        --components="rustc,cargo,rust-std-$(uname -m)-unknown-linux-gnu,clippy-preview,rustfmt-preview" \
+    && rm -rf /tmp/rust.tar.gz "/tmp/$rust"
+ENV PATH=/opt/rust/bin:$PATH CARGO_HOME=/src/build/docker/cargo
+
 COPY --from=ghcr.io/astral-sh/uv:0.13.7@sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490 \
     /uv /uvx /usr/local/bin/
 

@@ -18,7 +18,7 @@
 //             once, so every thread of a checked execution ends and a caller
 //             that would wait forever shows as one that never finishes
 //   wasm      __wasm__: src/wasm.hpp, in place of all of this file, for
-//             trimkit.wasm (src/wasm.cpp): one thread, no OS
+//             trimkit.wasm (src/door.cpp): one thread, no OS
 //
 // Nothing here knows about jobs, slots or Python; gil.hpp and the Vulkan code
 // use the fork hooks too.
