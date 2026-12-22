@@ -331,7 +331,7 @@ def site(directory: Path, module: Path) -> None:
     the README's own words, each module's docstring up to its first section
     and its entries, trimkit.wasm's exports and size (`module`), and the
     sources the example pages show, and their docstrings as their pages'
-    words. The example that runs live is beside it.
+    words. The examples that run live are beside it.
     """
     check_recorded()
     modules = [
@@ -369,5 +369,6 @@ def site(directory: Path, module: Path) -> None:
     }
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "site.json").write_text(json.dumps(data, indent=1))
-    # and the example its page runs live, where the site's own packages are found
-    (directory / "rays.ts").write_text(sources["rays.ts"])
+    # and the examples their pages run live, where the site's own packages are found
+    for name in ("rays.ts", "ur10.ts"):
+        (directory / name).write_text(sources[name])

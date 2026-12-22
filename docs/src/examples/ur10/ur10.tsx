@@ -1,14 +1,33 @@
-// The UR10 example: Python's plan, recorded
+// The UR10 example: examples/ur10.ts planning live, beside Python's plan, recorded
 import { render } from "preact";
 import { Markdown } from "../../components";
 import site from "../../generated/site.json";
-import { Example } from "../example";
+import { mount, type Plan } from "../../generated/ur10.ts";
+import { Example, type Cell } from "../example";
 
 const glb = new URL("../../../assets/ur10.glb", import.meta.url).href;
+
+const cells = (status: string, plan?: Plan): Cell[] => [
+  ["the arm", status, status === "driving"],
+  ["planned in", plan ? `${plan.ms.toFixed(0)} ms` : "–"],
+  ["steps", plan ? `${plan.steps}` : "–"],
+  ["checked clearance", plan ? `${(Math.min(...plan.clearance) * 1e3).toFixed(1)} mm` : "–"],
+];
 
 render(
   <Example
     name="ur10"
+    live={{
+      mount: (canvas, report, recording) => mount(canvas, (...now) => report(cells(...now)), recording, glb),
+      hint: "drag the block or the start, orbit with the rest",
+      caption: (
+        <>
+          The page runs <code>examples/ur10.ts</code>. Moving the block or the start stops the arm, and once they are
+          still it plans again from scratch: one <code>CollisionScene.collides</code> call over 101 waypoints a step,
+          then one over 2001 to check. It drives only a path that passes, drawn magenta where it is within 25 mm.
+        </>
+      ),
+    }}
     caption={
       <>
         Recorded by trimesh's{" "}
@@ -23,7 +42,7 @@ render(
         plays in three.js and Blender as it is.
       </>
     }
-    needs={{ py: "robot_descriptions xacrodoc yourdfpy sympy scipy" }}
+    needs={{ py: "robot_descriptions xacrodoc yourdfpy sympy scipy", ts: "three" }}
   >
     <Markdown text={site.intros.ur10} />
     <p class="credit">

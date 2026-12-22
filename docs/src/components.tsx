@@ -136,34 +136,69 @@ export function ApiEntry({ entry }: { entry: Entry }) {
   );
 }
 
-// each language an example is written in: its tab, its highlighting, and how to get trimkit for it
+// each language an example is written in: its extension, its tab, its highlighting, and how to get trimkit for it
 const LANGUAGES = [
   ["py", "Python", "python", "pip install trimkit"],
   ["ts", "TypeScript", "typescript", "npm install @trimesh/trimkit"],
   ["rs", "Rust", "rust", "cargo add trimkit"],
 ] as const;
 
-// examples/`name` in every language it is written in, each in full under its tab, after what it needs:
-// `needs` names what else a language's file imports, beside trimkit
-export function Sources({ name, needs = {} }: { name: string; needs?: { [extension: string]: string } }) {
+// an example's source, the one `// #region boilerplate: what` it may have folded shut under its name
+function Source({ code, language }: { code: string; language: string }) {
+  const [before, what, folded, after] = code.split(/^\/\/ #region ([^\n]*)\n([\s\S]*?)^\/\/ #endregion\n/m);
+  if (folded === undefined) return <Code code={code} language={language} />;
+  return (
+    <>
+      <Code code={before} language={language} />
+      <details class="fold">
+        <summary>
+          {what} ({folded.trimEnd().split("\n").length} lines)
+        </summary>
+        <Code code={folded} language={language} />
+      </details>
+      <Code code={after.replace(/^\n+/, "")} language={language} />
+    </>
+  );
+}
+
+// examples/`name` in every language it is written in, a tab each: its figure, if the page has one, then what it
+// needs (`needs` names what else a language's file imports, beside trimkit) and its source
+export function Sources({
+  name,
+  needs = {},
+  first = "py",
+  figure,
+  onShow,
+}: {
+  name: string;
+  needs?: { [extension: string]: string };
+  first?: string;
+  figure?: (extension: string) => ComponentChildren;
+  onShow?: (extension: string) => void;
+}) {
   const sources: { [file: string]: string } = site.sources;
   const written = LANGUAGES.filter(([extension]) => `${name}.${extension}` in sources);
-  const [shown, setShown] = useState<string>(written[0][1]);
+  const [shown, setShown] = useState(first);
   return (
     <Tabs
-      shown={shown}
-      onShow={setShown}
+      shown={written.find(([extension]) => extension === shown)![1]}
+      onShow={(tab) => {
+        const [extension] = written.find(([, title]) => title === tab)!;
+        setShown(extension);
+        onShow?.(extension);
+      }}
       tabs={written.map(([extension, tab, language, install]) => [
         tab,
         () => (
           <>
+            {figure?.(extension)}
             <Code code={[install, needs[extension]].filter(Boolean).join(" ")} language="bash" />
             <h3>
               <code>
                 examples/{name}.{extension}
               </code>
             </h3>
-            <Code code={sources[`${name}.${extension}`]} language={language} />
+            <Source code={sources[`${name}.${extension}`]} language={language} />
           </>
         ),
       ])}

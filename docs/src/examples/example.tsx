@@ -1,8 +1,8 @@
-// What every example page is: its words, then one figure of what examples/*.py made, beside a `WASM` tab
-// running it live on trimkit.wasm where there is one, then its source in every language it is written in
+// What every example page is: its words, then a tab for each language it is written in, with its figure over its
+// source: TypeScript's runs live on trimkit.wasm where there is a demo, and the rest show what examples/*.py made
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { Layout, Sources, Tabs } from "../components";
+import { Layout, Sources } from "../components";
 import ur10 from "url:../../assets/ur10.json";
 import rays from "url:../../assets/rays.json";
 
@@ -10,7 +10,8 @@ import rays from "url:../../assets/rays.json";
 export const EXAMPLES = {
   ur10: {
     title: "A UR10e, a cubby, and a block",
-    blurb: "Motion planning as scipy on a B-spline, one batched collides call an evaluation, recorded as a glTF.",
+    blurb:
+      "Motion planning as least squares on a B-spline, one batched collides call an evaluation. Live: drag the block, and the arm plans again.",
     image: new URL("../../assets/ur10.webp", import.meta.url).href,
     recording: ur10,
   },
@@ -25,8 +26,12 @@ export const EXAMPLES = {
 
 export type Cell = [name: string, value: string, hot?: boolean];
 export interface Live {
-  // run the demo in `canvas`, reporting through `report`, and answer how to pause it
-  mount: (canvas: HTMLCanvasElement, report: (cells: Cell[]) => void) => Promise<(pause: boolean) => void>;
+  // run the demo of `recording` in `canvas`, reporting through `report`, and answer how to pause it
+  mount: (
+    canvas: HTMLCanvasElement,
+    report: (cells: Cell[]) => void,
+    recording: any,
+  ) => Promise<(pause: boolean) => void>;
   hint: string;
   caption: ComponentChildren;
 }
@@ -59,8 +64,8 @@ function Running({
   const [cells, setCells] = useState<Cell[]>([]);
   const [failed, setFailed] = useState<string>();
   useEffect(() => {
-    live
-      .mount(canvas.current!, setCells)
+    recording
+      .then((data) => live.mount(canvas.current!, setCells, data))
       .then(onPause)
       .catch((error) => setFailed(String(error)));
   }, []);
@@ -103,35 +108,31 @@ export function Example(props: {
 }) {
   const { title, blurb, image, recording: url } = EXAMPLES[props.name];
   const { live } = props;
-  // the recording, fetched once for both tabs
+  // the recording, fetched once for every tab
   const [recording] = useState(() => fetch(url).then((r) => r.json()));
-  const [tab, setTab] = useState(live ? "WASM" : "Python");
   const pause = useRef<(pause: boolean) => void>(undefined);
-  const recorded = () => <Output image={image} recording={recording} />;
+  const figure = (running?: Live) => (
+    <figure class="wide">
+      {running ? (
+        <Running live={running} image={image} recording={recording} onPause={(p) => (pause.current = p)} />
+      ) : (
+        <Output image={image} recording={recording} />
+      )}
+      <figcaption>{running ? running.caption : props.caption}</figcaption>
+    </figure>
+  );
   return (
     <Layout here={`examples/${props.name}/`}>
       <h1>{title}</h1>
       <p class="subtitle">{blurb}</p>
       {props.children}
-      <figure class="wide">
-        {live ? (
-          <Tabs
-            shown={tab}
-            onShow={(name) => (setTab(name), pause.current?.(name !== "WASM"))}
-            tabs={[
-              [
-                "WASM",
-                () => <Running live={live} image={image} recording={recording} onPause={(p) => (pause.current = p)} />,
-              ],
-              ["Python", recorded],
-            ]}
-          />
-        ) : (
-          recorded()
-        )}
-        <figcaption>{live && tab === "WASM" ? live.caption : props.caption}</figcaption>
-      </figure>
-      <Sources name={props.name} needs={props.needs} />
+      <Sources
+        name={props.name}
+        needs={props.needs}
+        first={live ? "ts" : "py"}
+        figure={(extension) => figure(extension === "ts" ? live : undefined)}
+        onShow={(extension) => pause.current?.(extension !== "ts")}
+      />
     </Layout>
   );
 }

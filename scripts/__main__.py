@@ -1302,18 +1302,18 @@ def cmd_lint(args) -> None:
     builder.check()
     check_door()
     check_default_ints()
-    # an example is shown in full: nothing of it folded away as boilerplate
-    # (docs/src/components.tsx, Sources), so whatever isn't trimkit is cut
+    # an example is shown nearly in full: at most one `// #region boilerplate`
+    # of it folded (docs/src/components.tsx, Source), so the rest is trimkit
     found = [
         str(p.relative_to(ROOT))
         for p in [
             *builder.tracked_under(ROOT / "examples"),
             *builder.tracked_under(ROOT / "docs" / "src" / "examples"),
         ]
-        if "#region" in p.read_text(errors="replace")
+        if p.read_text(errors="replace").count("#region") > 1
     ]
     if found:
-        sys.exit("an example is shown in full, with no #region folded away:\n  " + "\n  ".join(found))
+        sys.exit("an example folds away at most one #region:\n  " + "\n  ".join(found))
     # the README's generated tables, from the stubs and trimkit.toml in the tree
     api.check()
     api.check_recorded()

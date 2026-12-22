@@ -41,9 +41,9 @@ render(
       one, so asking again with the same arrays costs only comparing them.
     </span>
     <p>
-      <b>WASM</b> traces the field in this page, one ray per pixel, every frame. <b>Python</b> is{" "}
-      <code>examples/rays.py</code> as it ran. The TypeScript and Rust make the same shapes with <code>contour</code>{" "}
-      rather than trimesh's primitives, so their face counts differ.
+      <b>TypeScript</b> traces the field in this page on trimkit.wasm, one ray per pixel, every frame. The other tabs
+      show the frame <code>examples/rays.py</code> traced. The TypeScript and Rust make the same shapes with{" "}
+      <code>contour</code> rather than trimesh's primitives, so their face counts differ.
     </p>
   </Example>,
   document.getElementById("root")!,
