@@ -200,7 +200,7 @@ include = ["vendor/dragonbox/include/dragonbox"]
 [upstream.draco]
 repo = "google/draco"
 ref = "main"
-commit = "80bd29bb2c2badfada765dfd4c6de571e5fe8273"
+commit = "d6c1acf366a9c8745e6f1e96d94c2ddcad279e21"
 tree_sha256 = "fb49526763b437e7ee1b8ed94636f55774f80b91080a7ee014979b8c3540d8aa"
 spdx = "Apache-2.0"
 # its LICENSE is the bare Apache text: this is the notice its sources carry
@@ -252,8 +252,8 @@ include = ["vendor/vulkan_headers/include"]
 [upstream.meshoptimizer]
 repo = "zeux/meshoptimizer"
 ref = "master"
-commit = "2111560a8f647c51d0707b5e677019753e6ea080"
-tree_sha256 = "dccd0e9a19dee0ec4441c34109c84267395bffc689fbd4d537378bf91c587793"
+commit = "67a14bf4845963b35b67f857234ab3baf62260d9"
+tree_sha256 = "0649abf0a718e2e8f748eb10836312ad4de033313ec56f2554d00ccd2fe81f58"
 spdx = "MIT"
 # the simplifier, and the vertex and index codecs and filters of glTF's
 # EXT_meshopt_compression: they need nothing else from the library
@@ -267,8 +267,8 @@ sources = [
 include = ["vendor/meshoptimizer/src"]
 
 [upstream.meshoptimizer.patches]
-"meshoptimizer-index-delta-magnitude.patch" = "c82c2e83c33793965ccb4014ef41f1012bbd07f2303ead1c0c04fbfdcd664098"
-"meshoptimizer-quaternion-rotate-shift.patch" = "1731cb043a52f35301b3a703385cdff685e2a329668c0797312d78ca2d7f2ee4"
+"meshoptimizer-index-delta-magnitude.patch" = "72a9faa2f591e631362b53a1404c1d8f7542f542865dd90920c528c4ab88c03f"
+"meshoptimizer-quaternion-rotate-shift.patch" = "62960fcf9ff441ac2cdf062ccb379fea17d63a5e800c96e503de6757f8197197"
 
 # wasm2c's runtime alone, which the C it writes of the guest calls: memory,
 # tables, traps and the call stack's depth. The guest's C

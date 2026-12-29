@@ -37,8 +37,6 @@
 (*   E   an epoch names one job, so a worker skips only a job it drained   *)
 (*   B   `busy` counts each caller's thread inside a call, and each worker *)
 (*       holding a core in a job, and nothing else                         *)
-(*   P5  a caller that has closed its job waits only for workers each      *)
-(*       holding no more than one first claim of it                        *)
 (* And of every step:                                                      *)
 (*   P3  a worker thread starts only at a call's wake that finds fewer     *)
 (*       live than it wants, or in the chain such a wake started: never    *)
@@ -69,7 +67,6 @@ CONSTANTS
     Calls,       \* calls each makes, one after another
     Cap,         \* the most workers (worker_cap)
     Cpus,        \* the cores threads run items on: Cap + 1 in the C++; more is a machine that is never full
-    FirstClaim,  \* the most items a first claim takes (policy::claim_items, of a thread that has run none)
     NSlots,      \* slots jobs are shared from (SLOTS)
     Items,       \* items in each call a caller makes
     ThrowAt,     \* the item that fails, in every call, or 0 for none
@@ -169,11 +166,10 @@ SpawnWorker(st, lv) ==
 ----------------------------------------------------------------------------
 \* claim_range and run_range, shared by callers and workers
 
-\* the next range, of any size: the policy's claim_items, as a free choice,
-\* but a worker's, which is never more than a first claim (worker_claims_grow:
-\* or is). None once every item is handed out; none, and the call marked
-\* refused, once the exit closed the gate; none once the job stopped. One
-\* fetch-add (claim_load_then_store: a load, then a store)
+\* the next range, of any size: the policy's claim_items, as a free choice.
+\* None once every item is handed out; none, and the call marked refused, once
+\* the exit closed the gate; none once the job stopped. One fetch-add
+\* (claim_load_then_store: a load, then a store)
 Claim(t, f, none) ==
     IF job[f.j].next > job[f.j].count
     THEN job' = Touch(f.j) /\ Go(t, [f EXCEPT !.pc = none])
@@ -182,12 +178,11 @@ Claim(t, f, none) ==
     ELSE IF job[f.j].stopped
     THEN job' = Touch(f.j) /\ Go(t, [f EXCEPT !.pc = none])
     ELSE \E take \in 1 .. (job[f.j].count - job[f.j].next + 1):
-             /\ f.kind = "worker" /\ ~Broken("worker_claims_grow") => take <= FirstClaim
-             /\ IF Broken("claim_load_then_store")
-                THEN /\ job' = Touch(f.j)
-                     /\ Go(t, [f EXCEPT !.pc = "ClaimStore", !.b = job[f.j].next, !.e = job[f.j].next + take])
-                ELSE /\ job' = [Touch(f.j) EXCEPT ![f.j].next = job[f.j].next + take, ![f.j].claimed_after_exit = @ \/ gate]
-                     /\ Go(t, [f EXCEPT !.pc = "Run", !.b = job[f.j].next, !.e = job[f.j].next + take])
+             IF Broken("claim_load_then_store")
+             THEN /\ job' = Touch(f.j)
+                  /\ Go(t, [f EXCEPT !.pc = "ClaimStore", !.b = job[f.j].next, !.e = job[f.j].next + take])
+             ELSE /\ job' = [Touch(f.j) EXCEPT ![f.j].next = job[f.j].next + take, ![f.j].claimed_after_exit = @ \/ gate]
+                  /\ Go(t, [f EXCEPT !.pc = "Run", !.b = job[f.j].next, !.e = job[f.j].next + take])
 
 ClaimStore(t, f) ==
     /\ job' = [Touch(f.j) EXCEPT ![f.j].next = f.e]
@@ -700,14 +695,6 @@ R == \A j \in 1 .. MaxJobs :
        job[j].returned => job[j].done = 1 .. job[j].count \/ job[j].failed \/ job[j].interrupted
 
 B == busy = Cardinality({t \in Threads : Busy(t)})
-
-\* a caller that has closed its job waits for the workers inside it, each of
-\* which holds no more of it than one first claim: the wait is that long,
-\* however far the caller's own claims grew
-P5 == \A t \in Threads : \A i \in 1 .. Len(stack[t]) :
-        LET f == stack[t][i] IN
-        f.kind = "caller" /\ f.closed /\ ~f.gone =>
-            \A w \in Workers : stack[w] # <<>> /\ stack[w][1].j = f.j => stack[w][1].e - stack[w][1].b <= FirstClaim
 
 Calling == \E t \in Threads : \E i \in 1 .. Len(stack[t]) : stack[t][i].kind = "caller"
 L1 == <>(~Calling /\ \A t \in 1 .. Callers : calls[t] = 0)

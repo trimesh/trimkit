@@ -80,7 +80,11 @@ export type MeshoptMode = (typeof MeshoptMode)[keyof typeof MeshoptMode];
 export const MeshoptFilter = { NONE: 0, OCTAHEDRAL: 1, QUATERNION: 2, EXPONENTIAL: 3, COLOR: 4 } as const;
 export type MeshoptFilter = (typeof MeshoptFilter)[keyof typeof MeshoptFilter];
 
-/** Compress a glTF bufferView of elements of `stride` bytes. */
+/**
+ * Compress a glTF bufferView of elements of `stride` bytes. What the codec
+ * can't hold throws: `INDICES` with a jump of 2^30 or more between neighbours,
+ * and `TRIANGLES` with an index of 2^32 - 1.
+ */
 export function meshoptEncode(view: Uint8Array, stride: number, mode: MeshoptMode): Uint8Array {
   return new Uint8Array(
     call("trimkit_meshopt_encode", array(view, [view.length / stride, stride], UINT8), mode)[0].bytes,

@@ -9,7 +9,7 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Thin bindings to stable, fast geometry code: rays, collisions, BVHs, decomposition, simplification and glTF compression"
+description = "Bindings to mature, stable implementations of iterative algorithms like quadric edge collapse, collisions, marching cubes, and ray checks"
 repository = "https://github.com/trimesh/trimkit"
 homepage = "https://trimesh.github.io/trimkit/"
 readme = "README.md"
@@ -20,7 +20,8 @@ build = "build.rs"
 include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/units.rs", "/src/", "/cpp/", "/examples/", "/tests/", "/rustfmt.toml", "/README.md", "/LICENSE", "/licenses/"]
 
 [dependencies]
-nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+bytemuck = "1.25"
+nalgebra = { version = "0.35", default-features = false, features = ["std", "convert-bytemuck"] }
 
 [build-dependencies]
 cc = { version = "1.14", features = ["parallel"] }

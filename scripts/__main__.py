@@ -1880,7 +1880,7 @@ def cmd_genmc(args) -> None:
 MODEL_BASE = {
     "Callers": 1, "Calls": 2, "Cap": 1, "NSlots": 2, "Items": 2, "ThrowAt": 0, "NestAt": 0,
     "Interrupt": False, "SpawnFails": False, "IdleExit": False, "Fork": False, "AtExit": False,
-    "FirstClaim": 1, "Stall": False,
+    "Stall": False,
 }  # fmt: skip
 MODEL_SCENARIOS = {
     "two sequential calls": ({}, 130_000),
@@ -1927,14 +1927,12 @@ MODEL_MUTATIONS = {
     # a thread started or woken, or a worker taking a core, with every core busy
     "wake_ignores_busy": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
     "join_ignores_busy": ("P4", {"Callers": 2, "Calls": 1, "NSlots": 1}),
-    # a worker holding more than a first claim as its caller waits for it
-    "worker_claims_grow": ("P5", {"Calls": 1}),
     # a wake that wakes none of the sleepers it asked for
     "wake_wakes_none": ("L1", {"Stall": True}),
     # a call failed for a thread that couldn't start, which its caller can't see
     "spawn_failure_fails_job": ("D", {"Calls": 1, "SpawnFails": True}),
 }
-MODEL_PROPERTIES = ["S1", "S2", "S3", "P1", "P2", "R", "D", "X", "E", "B", "P5"]
+MODEL_PROPERTIES = ["S1", "S2", "S3", "P1", "P2", "R", "D", "X", "E", "B"]
 # no run of TLC takes this long but one that can't end: a model whose state
 # space has no bound (a mutation that bumps the wake for ever) fails here
 MODEL_SECONDS = 3600
@@ -2209,17 +2207,17 @@ CODE_MUTANTS = {
         ),
         fuzz_verdict=HANG,
     ),
-    # a worker's claims growing as its caller's do: what a caller waits for at
-    # the end is then as long as the worker has run
-    "worker_claims_grow": PlantedBug(
+    # the pool as it was: each of a worker's claims a first claim, so on many
+    # cores they contend for the counter and for the pages they write
+    "worker_claims_stay_first": PlantedBug(
         ("fuzz",),
         (
             (
-                'claim_range(*job, policy::Ran{0, 0, ran.item_ns}, "WorkerClaim", &begin, &end)',
                 'claim_range(*job, ran, "WorkerClaim", &begin, &end)',
+                'claim_range(*job, policy::Ran{0, 0, ran.item_ns}, "WorkerClaim", &begin, &end)',
             ),
         ),
-        fuzz_verdict="C1: a worker's claim grew past a first claim",
+        fuzz_verdict="C1: a worker's claims never grew",
     ),
     "failure_not_stopping": PlantedBug(
         ("fuzz",),
@@ -2340,6 +2338,20 @@ CODE_MUTANTS = {
         "src/trimkit.hpp",
         test_verdict="test_answers_are_the_maps",
     ),
+    # a check on the pool refusing with whichever bad item a thread met first:
+    # the row its message names depends on the schedule
+    "refusal_by_schedule": PlantedBug(
+        ("test",),
+        (
+            (
+                "    } catch (const std::invalid_argument&) {\n"
+                "        body(std::size_t{0}, count);\n        throw;\n",
+                "    } catch (const std::invalid_argument&) {\n        throw;\n",
+            ),
+        ),
+        "src/trimkit.hpp",
+        test_verdict="test_a_refusal_names_the_first_bad",
+    ),
     # the pool's fork handler never installed: a child keeps its parent's slots, counts and exit gate
     "fork_handler_not_installed": PlantedBug(
         ("test",),
@@ -2436,8 +2448,8 @@ CODE_MUTANTS = {
         ("test",),
         (
             (
-                "!indexes(instances.index[i], mesh_count)",
-                "!indexes(instances.index[i], mesh_count + 1)",
+                "!indexes(mesh, mesh_count)",
+                "!indexes(mesh, mesh_count + 1)",
             ),
         ),
         "src/trimkit.hpp",
@@ -2447,9 +2459,10 @@ CODE_MUTANTS = {
         ("test",),
         (
             (
-                "        if (a == b) {\n"
-                '            trimkit::refuse("pairs names one instance twice at row " + std::to_string(p));\n'
-                "        }\n",
+                "            if (a == b) {\n"
+                "                trimkit::refuse("
+                '"pairs names one instance twice at row " + std::to_string(p));\n'
+                "            }\n",
                 "",
             ),
         ),
@@ -2804,10 +2817,7 @@ def _replay(spec: Path, log: Path, constants: dict) -> tuple[bool, int, int]:
         shutil.copy(spec / module, here)
     values = {**MODEL_BASE, "IdleExit": True, **{k: v for k, v in constants.items() if k != "records"}}
     values["Interrupt"] = bool(values["Interrupt"])
-    # the cores as the C++ has them, and a first claim of any size: the log's
-    # are in items of whatever each cost
-    values["Cpus"] = values["Cap"] + 1
-    values["FirstClaim"] = values["Items"]
+    values["Cpus"] = values["Cap"] + 1  # the cores as the C++ has them
     lines = [
         f"    {key} = {str(value).upper() if isinstance(value, bool) else value}"
         for key, value in values.items()

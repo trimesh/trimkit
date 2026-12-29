@@ -523,22 +523,19 @@ public:
             trimkit::warn("use_gpu: " + scene_.device_failure() + "; this scene answers on the CPU");
         }
         // the default instances, each mesh once where it is, placed now
-        trimkit::Instances instances =
-            trimkit::read_instances(trimkit::InstanceArrays{}, scene_.size(), /*rigid=*/false);
         const trimkit::GilReleased release;
-        last_ = scene_.place(std::move(instances));
+        last_ = scene_.place(trimkit::read_instances(trimkit::InstanceArrays{}, scene_.size()));
     }
 
     // the boxes a query with these instances culls rays by, without building
     // a top level: the same placement a query makes
     Boxes boxes(const trimkit::InstanceMatrices& matrices_argument,
                 const trimkit::InstanceIndex& index_argument) const {
-        trimkit::Instances instances = trimkit::read_instances(
-            trimkit::view_instances(index_argument, matrices_argument).arrays, scene_.size(), /*rigid=*/false);
+        const trimkit::InstanceViews views = trimkit::view_instances(index_argument, matrices_argument);
         std::vector<double> boxes;
         {
             const trimkit::GilReleased release;
-            boxes = scene_.boxes(std::move(instances));
+            boxes = scene_.boxes(trimkit::read_instances(views.arrays, scene_.size()));
         }
         return {boxes.data(), boxes.size() / 6};
     }
@@ -616,11 +613,10 @@ private:
         if (trimkit::same_instances(views.arrays, trimkit::RayMeshes::placed_from(*last))) {
             return last;
         }
-        trimkit::Instances instances = trimkit::read_instances(views.arrays, scene_.size(), /*rigid=*/false);
         std::shared_ptr<const trimkit::RayTopLevel> built;
         {
             const trimkit::GilReleased release;
-            built = scene_.place(std::move(instances));
+            built = scene_.place(trimkit::read_instances(views.arrays, scene_.size()));
         }
         {
             const nb::ft_lock_guard guard(last_lock_);
@@ -1639,8 +1635,8 @@ modes : (n,) int64
   Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
   multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
   bytes, and TRIANGLES a count that is a multiple of 3. INDICES with a
-  jump of 2**30 or more between neighbours, which the codec can't hold,
-  raise ValueError.
+  jump of 2**30 or more between neighbours, and TRIANGLES with an index of
+  2**32 - 1, raise ValueError: the codec can't hold them.
 
 Returns
 -------
@@ -1747,13 +1743,13 @@ public:
     explicit CollisionResult(trimkit::Out<std::int64_t> pairs) : pairs_(std::move(pairs)) {}
 
     // from a query's rows, every field measured
-    explicit CollisionResult(const std::vector<trimkit::Unset<trimkit::CollisionRow>>& rows) {
-        trimkit::CollisionColumns columns = trimkit::collision_columns(rows);
-        pairs_ = trimkit::to_numpy_rows(std::move(columns.pairs), {2});
-        faces_ = trimkit::to_numpy_rows(std::move(columns.faces), {2});
-        distances_ = trimkit::to_numpy(std::move(columns.distances), {rows.size()});
-        points_ = trimkit::to_numpy_rows(std::move(columns.points), {2, 3});
-        normals_ = trimkit::to_numpy_rows(std::move(columns.normals), {3});
+    explicit CollisionResult(trimkit::CollisionColumns columns) {
+        const std::size_t rows = columns.size();
+        pairs_ = trimkit::to_numpy_rows<std::int64_t>(std::move(columns.pairs), {2});
+        faces_ = trimkit::to_numpy_rows<std::int64_t>(std::move(columns.faces), {2});
+        distances_ = trimkit::to_numpy<double>(std::move(columns.distances), {rows});
+        points_ = trimkit::to_numpy_rows<double>(std::move(columns.points), {2, 3});
+        normals_ = trimkit::to_numpy_rows<double>(std::move(columns.normals), {3});
     }
 
     std::size_t size() const { return pairs_.shape(0); }
@@ -1831,16 +1827,16 @@ public:
                              const trimkit::InstanceIndex& index_argument, const PairsArg& pairs_argument,
                              trimkit::Number<double> margin, trimkit::Flag return_distance,
                              trimkit::Number<std::int64_t> maximum_contacts) const {
-        const trimkit::Instances instances = rigid_instances(matrices_argument, index_argument);
-        const std::optional<std::vector<std::int64_t>> pairs = read_pairs(pairs_argument);
+        const trimkit::InstanceViews instances = trimkit::view_instances(index_argument, matrices_argument);
+        const PairsView pairs = view_pairs(pairs_argument);
         std::vector<trimkit::Unset<std::int64_t>> touching;
-        std::vector<trimkit::Unset<trimkit::CollisionRow>> contacts;
+        trimkit::CollisionColumns contacts;
         trimkit::with_pool([&](const trimkit::parallel::Stop& stop) {
-            meshes_.collides(instances, pairs, margin, maximum_contacts, stop, &touching,
+            meshes_.collides(instances.arrays, pairs.rows, margin, maximum_contacts, stop, &touching,
                              return_distance ? &contacts : nullptr);
         });
         if (return_distance) {
-            return CollisionResult(contacts);
+            return CollisionResult(std::move(contacts));
         }
         return CollisionResult(trimkit::to_numpy_rows<std::int64_t>(std::move(touching), {2}));
     }
@@ -1848,45 +1844,39 @@ public:
     CollisionResult distances(const trimkit::InstanceMatrices& matrices_argument,
                               const trimkit::InstanceIndex& index_argument, const PairsArg& pairs_argument,
                               trimkit::Number<double> upper_bound) const {
-        const trimkit::Instances instances = rigid_instances(matrices_argument, index_argument);
-        const std::optional<std::vector<std::int64_t>> pairs = read_pairs(pairs_argument);
+        const trimkit::InstanceViews instances = trimkit::view_instances(index_argument, matrices_argument);
+        const PairsView pairs = view_pairs(pairs_argument);
         return CollisionResult(trimkit::with_pool([&](const trimkit::parallel::Stop& stop) {
-            return meshes_.distances(instances, pairs, upper_bound, stop);
+            return meshes_.distances(instances.arrays, pairs.rows, upper_bound, stop);
         }));
     }
 
     // the box each instance is culled by, as these instances place it
     Boxes boxes(const trimkit::InstanceMatrices& matrices_argument,
                 const trimkit::InstanceIndex& index_argument) const {
-        const trimkit::Instances instances = rigid_instances(matrices_argument, index_argument);
-        std::vector<double> boxes;
+        const trimkit::InstanceViews instances = trimkit::view_instances(index_argument, matrices_argument);
+        std::vector<trimkit::Unset<double>> boxes;
         {
             const trimkit::GilReleased release;
-            boxes = meshes_.boxes(instances);
+            boxes = meshes_.boxes(instances.arrays);
         }
-        return {boxes.data(), boxes.size() / 6};
+        return {trimkit::elements(boxes), boxes.size() / 6};
     }
 
 private:
-    // Which mesh each instance places and where, read and checked, rigid
-    // transforms only: `instance_index` and `instance_matrices` may each be
-    // None, for one instance per mesh and the identity
-    trimkit::Instances rigid_instances(const trimkit::InstanceMatrices& matrices_argument,
-                                       const trimkit::InstanceIndex& index_argument) const {
-        return trimkit::read_instances(trimkit::view_instances(index_argument, matrices_argument).arrays,
-                                       meshes_.size(),
-                                       /*rigid=*/true);
-    }
-
-    // the instance pairs a query names, or none for every pair, copied for
-    // the unit to check the copy, as faces are: what indexes our memory is
-    // never read from the caller's again
-    static std::optional<std::vector<std::int64_t>> read_pairs(const PairsArg& pairs_argument) {
-        if (pairs_argument.is_none()) {
-            return std::nullopt;
+    // the instance pairs a query names, or none for every pair, viewed and
+    // held for the unit to copy
+    struct PairsView {
+        trimkit::In<std::int64_t, -1, 2> given;
+        std::optional<trimkit::InstancePairs> rows;
+    };
+    static PairsView view_pairs(const PairsArg& pairs_argument) {
+        PairsView pairs;
+        if (!pairs_argument.is_none()) {
+            pairs.given = trimkit::view(pairs_argument, "pairs");
+            pairs.rows = trimkit::InstancePairs{pairs.given.data(), pairs.given.shape(0)};
         }
-        const trimkit::In<std::int64_t, -1, 2> given = trimkit::read(pairs_argument, "pairs");
-        return std::vector<std::int64_t>(given.data(), given.data() + (2 * given.shape(0)));
+        return pairs;
     }
 
     trimkit::CollisionMeshes meshes_;

@@ -169,6 +169,21 @@ def test_indices_the_codec_would_lose_are_refused():
 
 
 @meshopt_skip
+def test_a_triangle_index_the_codec_would_lose_is_refused():
+    # a second (0, 1, 2) resets the encoder's recent vertices to 2**32 - 1, and
+    # not the decoder's: that index then decoded as another vertex, silently
+    lost = [[0, 1, 2], [0, 1, 2], [5, 2**32 - 1, 9]]
+    with pytest.raises(ValueError, match=r"^views\[0\] can't be encoded: .*2\*\*32 - 1"):
+        trimkit.exchange.meshopt_encode([index_rows(lost, 4)], modes(MODE.TRIANGLES))
+    # one less is kept, and so is the largest of 2 bytes
+    for stride, largest in ((4, 2**32 - 2), (2, 2**16 - 1)):
+        kept = index_rows([[0, 1, 2], [0, 1, 2], [5, largest, 9]], stride)
+        [buffer] = trimkit.exchange.meshopt_encode([kept], modes(MODE.TRIANGLES))
+        [view] = trimkit.exchange.meshopt_decode([buffer], layouts([9, stride, MODE.TRIANGLES, FILTER.NONE]))
+        assert np.array_equal(view, kept)
+
+
+@meshopt_skip
 def test_a_batch_is_its_buffers_one_at_a_time():
     rng = np.random.default_rng(0)
     views = [rng.integers(0, 256, (100 * k, 4 * k), dtype=np.uint8) for k in range(1, 9)]

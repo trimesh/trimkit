@@ -4,6 +4,8 @@ Would MuJoCo make a better collision engine for `CollisionScene` than coal? We b
 
 Measured 2026-11-20 on an i9-14900K (8 performance cores with 2 threads each, 16 efficiency cores: 32 threads). The machine had other jobs running, so every number is the minimum over interleaved rounds, each build timed in a fresh process (see Reproduce).
 
+Since 2026-12-28 the README's MuJoCo numbers come from `check/bench/benchmarks.py`, whose MuJoCo threads each take whole configurations. The "every core" table below has them share each configuration's pairs and wait for each other after it, while trimkit gets every configuration at once. That is slower for MuJoCo, so its claims about every core are too kind to trimkit. The one core table is not affected.
+
 ## The robots
 
 Three robots from `robot_descriptions`, each link's collision mesh replaced by its convex hull, and the pairs a motion planner would check: links not joined to each other, minus pairs that always or never touch (`trimkit_robot.py`). Times are µs per configuration.

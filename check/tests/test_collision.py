@@ -322,6 +322,154 @@ def test_instances_are_checked():
         one.collides(placed(0.0, 1.0), np.zeros(2, np.int64), pairs=np.array([[1, 1]], dtype=np.int64))
 
 
+def refusals_by_schedule(call) -> set[str]:
+    # what `call` is refused with, as the serial loop runs it, on the pool's
+    # own schedule, and on drawn ones
+    said = set()
+    try:
+        for schedule in range(-1, 9):
+            trimkit._schedule(schedule)
+            with pytest.raises(ValueError, match="instance") as refused:
+                call()
+            said.add(str(refused.value))
+    finally:
+        trimkit._schedule(0)
+    return said
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (lambda m, _: m.__setitem__((slice(None), 0, 0), 2.0), "must be rigid: instance 7001 "),
+        (lambda m, _: m.__setitem__((slice(None), 3, 0), 1.0), "the last row of instance 7001 is not"),
+        (lambda m, _: m.__setitem__((slice(None), 0, 3), 9.99e29), "instance 7001 is placed beyond"),
+        (lambda _, i: i.__setitem__(slice(None), 1), "names a mesh out of range at instance 7001"),
+    ],
+)
+def test_a_refusal_names_the_first_bad_instance(spoil, said):
+    # many instances checked on many threads at once, the same thing wrong
+    # with thousands of them and something else with the last: every schedule
+    # names the first, as a serial loop does
+    count = 20_000
+    matrices = np.tile(np.eye(4), (count, 1, 1))
+    index = np.zeros(count, dtype=np.int64)
+    spoil(matrices[7001:-1:3], index[7001:-1:3])
+    matrices[-1, 3, 3] = 2.0 if "beyond" not in said else 1.0
+    wide = scene(True, box((-1e28, -1e28, -1e28), (1e28, 1e28, 1e28)))
+    none = np.zeros((0, 2), dtype=np.int64)
+    for call in (
+        lambda: wide.collides(matrices, index, pairs=none),
+        lambda: wide.distances(matrices, index, pairs=none),
+        lambda: wide.boxes(matrices, index),
+    ):
+        (message,) = refusals_by_schedule(call)
+        assert said in message
+    if "rigid" not in said:
+        # and a ray scene, which reads its instances with the same code
+        rays = trimkit.RayScene([box((-1e28, -1e28, -1e28), (1e28, 1e28, 1e28))])
+        (message,) = refusals_by_schedule(lambda: rays.boxes(matrices, index))
+        assert said in message
+
+
+@pytest.mark.parametrize(
+    ("bad", "said"),
+    [
+        ((0, 2), "out of range at row 30001"),
+        ((-1, 0), "out of range at row 30001"),
+        ((1, 1), "twice at row 30001"),
+    ],
+)
+def test_a_refusal_names_the_first_bad_pair(bad, said):
+    # the same for the pairs a query names, wrong in both ways after the first
+    two = scene(True, box(), box())
+    pairs = np.tile(np.array([[0, 1]], dtype=np.int64), (200_000, 1))
+    pairs[30_001::7] = bad
+    pairs[30_002::7] = (0, 9)
+    pairs[30_003::7] = (0, 0)
+    for call in (
+        lambda: two.collides(pairs=pairs),
+        lambda: two.collides(pairs=pairs, return_distance=True),
+        lambda: two.distances(pairs=pairs),
+    ):
+        (message,) = refusals_by_schedule(call)
+        assert said in message
+
+
+def test_answers_are_the_same_on_any_schedule():
+    # every kernel in one batch, so what a thread keeps from pair to pair
+    # (coal's solver, its results, a walk's stack) follows each other kernel
+    # in every order the schedules draw: the answers stay the serial loop's
+    rng = np.random.default_rng(17)
+    mixed = scene([True, True, False, False], box(), sphere(8, 12), box(), sphere(6, 9))
+    count = 3_000
+    index = rng.integers(0, 4, count)
+    matrices = placed(*rng.uniform(0, 6, (count, 3)), rotations=[rotation(rng) for _ in range(count)])
+    first = np.arange(count, dtype=np.int64)
+    pairs = np.stack([first, (first + rng.integers(1, count, count)) % count], axis=1)
+    pairs = np.tile(pairs, (3, 1))
+
+    def answers():
+        return [
+            *collision_fields(mixed.distances(matrices, index, pairs=pairs)),
+            *collision_fields(mixed.distances(matrices, index, pairs=pairs, upper_bound=0.5)),
+            *collision_fields(
+                mixed.collides(matrices, index, pairs=pairs, return_distance=True, maximum_contacts=3)
+            ),
+            mixed.collides(matrices, index, pairs=pairs).pairs,
+            mixed.collides(matrices, index).pairs,
+            mixed.boxes(matrices, index).boxes(),
+        ]
+
+    try:
+        trimkit._schedule(-1)
+        serial = answers()
+        for schedule in range(8):
+            trimkit._schedule(schedule)
+            for got, want in zip(answers(), serial, strict=True):
+                assert got.tobytes() == want.tobytes()
+    finally:
+        trimkit._schedule(0)
+
+
+def test_arrays_written_during_a_call_are_refused_or_answered():
+    # another thread writes values out of range into a query's arrays, and
+    # back, all the while: what is checked is a copy, so each call is refused
+    # or answers for instances it has, and none reads past them
+    import threading
+
+    count = 6_000
+    one = scene(True)
+    matrices = placed(*np.random.default_rng(2).uniform(0, 40, (count, 3)))
+    index = np.zeros(count, dtype=np.int64)
+    pairs = np.arange(count - 1, dtype=np.int64)[:, None] + [0, 1]
+    calls = [
+        lambda: one.collides(matrices, index, pairs=pairs),
+        lambda: one.collides(matrices, index, pairs=pairs, return_distance=True),
+        lambda: one.distances(matrices, index, pairs=pairs),
+    ]
+    done = threading.Event()
+
+    def write():
+        while not done.is_set():
+            for array, bad in ((index, 1 << 40), (pairs, -(1 << 40)), (matrices, np.nan)):
+                kept = array[4_321].copy()
+                array[4_321] = bad
+                array[4_321] = kept
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        for turn in range(300):
+            try:
+                found = calls[turn % len(calls)]().pairs
+            except ValueError:
+                continue
+            assert ((found >= 0) & (found < count)).all()
+    finally:
+        done.set()
+        writer.join()
+
+
 def test_convex_scalar_is_every_mesh():
     meshes = [box(), box((0.5, 0.5, 0.5), (2, 2, 2))]
     matrices = placed(0.0, 0.0)

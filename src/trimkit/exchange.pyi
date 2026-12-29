@@ -300,8 +300,8 @@ def meshopt_encode(views: Sequence[Annotated[NDArray[numpy.uint8], dict(shape=(N
       Each one's `MeshoptMode`. ATTRIBUTES takes a byteStride that is a
       multiple of 4, up to 256; TRIANGLES and INDICES take indices of 2 or 4
       bytes, and TRIANGLES a count that is a multiple of 3. INDICES with a
-      jump of 2**30 or more between neighbours, which the codec can't hold,
-      raise ValueError.
+      jump of 2**30 or more between neighbours, and TRIANGLES with an index of
+      2**32 - 1, raise ValueError: the codec can't hold them.
 
     Returns
     -------

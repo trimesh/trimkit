@@ -1,6 +1,6 @@
 kind: fix
 
-upstream: not yet reported to meshoptimizer (v1.3 and master 2111560a8 both have it).
+upstream: not yet reported to meshoptimizer (v1.3 and master 67a14bf48 both have it).
 
 decodeFilterQuatSimd, on SSE and on NEON, rotates each decoded quaternion by
 `data[...] << 4`, where data is the encoded int16 w: its scale, with in its low
@@ -18,7 +18,7 @@ which the asan stage runs under UBSan, and fuzz/meshoptimizer_codec.cpp.
 
 --- a/src/vertexfilter.cpp
 +++ b/src/vertexfilter.cpp
-@@ -415,10 +415,13 @@
+@@ -410,10 +410,13 @@
  		// rotate and store
  		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
  
@@ -36,7 +36,7 @@ which the asan stage runs under UBSan, and fuzz/meshoptimizer_codec.cpp.
  	}
  }
  
-@@ -742,10 +745,13 @@
+@@ -733,10 +736,13 @@
  		// rotate and store
  		uint64_t* out = reinterpret_cast<uint64_t*>(&data[i * 4]);
  

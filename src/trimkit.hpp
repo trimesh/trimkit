@@ -115,10 +115,14 @@ inline void append_checked(const double* values, std::size_t count, std::vector<
 // An output element left unwritten when allocated: for an output whose every
 // element the binding writes, often from many threads, so it isn't filled
 // once first. `to_numpy<T>` hands a vector of these to numpy as T, and
-// `elements` writes them as T
+// `elements` reads and writes them as T
 template <typename T>
 struct Unset {
-    T value;
+    // in a union, so not even a T with a constructor is made until it is
+    // written; one with a destructor doesn't compile, as nothing would run it
+    union {
+        T value;
+    };
     // NOLINTNEXTLINE(modernize-use-equals-default,cppcoreguidelines-pro-type-member-init): left unwritten on purpose
     Unset() {}  // cppcheck-suppress uninitMemberVar ; left unwritten on purpose
 };
@@ -127,6 +131,11 @@ template <typename T>
 T* elements(std::vector<Unset<T>>& values) {
     static_assert(sizeof(Unset<T>) == sizeof(T) && std::is_standard_layout_v<Unset<T>>);
     return reinterpret_cast<T*>(values.data());  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast): the same layout
+}
+template <typename T>
+const T* elements(const std::vector<Unset<T>>& values) {
+    static_assert(sizeof(Unset<T>) == sizeof(T) && std::is_standard_layout_v<Unset<T>>);
+    return reinterpret_cast<const T*>(values.data());  // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast): as above
 }
 
 // The box around `count` 3D points (xyz rows): the least and greatest value
@@ -246,12 +255,12 @@ struct Instances {
     std::size_t count = 0;
     bool given_index = false;
     bool given_matrices = false;
-    std::vector<std::int64_t> index;  // empty unless given
-    std::vector<double> matrices;     // 16 a row, empty unless given
+    std::vector<Unset<std::int64_t>> index;  // empty unless given
+    std::vector<Unset<double>> matrices;     // 16 a row, empty unless given
 
-    std::size_t mesh(std::size_t i) const { return given_index ? static_cast<std::size_t>(index[i]) : i; }
+    std::size_t mesh(std::size_t i) const { return given_index ? static_cast<std::size_t>(elements(index)[i]) : i; }
     const double* matrix(std::size_t i) const {
-        return given_matrices ? matrices.data() + (16 * i) : IDENTITY_TRANSFORM;
+        return given_matrices ? elements(matrices) + (16 * i) : IDENTITY_TRANSFORM;
     }
 };
 
@@ -280,51 +289,6 @@ inline bool same_instances(const InstanceArrays& arrays, const Instances& instan
     return same_index && (!arrays.given_matrices || (16 * arrays.matrix_rows == instances.matrices.size() &&
                                                      std::memcmp(arrays.matrices, instances.matrices.data(),
                                                                  instances.matrices.size() * sizeof(double)) == 0));
-}
-
-// A query's instances read: each array copied once and the copy checked, the
-// one place any of this is checked. Values finite and bounded, one row per
-// instance, meshes in range, a last row of [0, 0, 0, 1], and for a scene
-// that takes only rigid transforms (`rigid`), a rotation. A scene whose
-// transforms need only be invertible checks that where it inverts them
-inline Instances read_instances(const InstanceArrays& arrays, std::size_t mesh_count, bool rigid) {
-    Instances instances;
-    instances.given_index = arrays.given_index;
-    instances.given_matrices = arrays.given_matrices;
-    instances.count = mesh_count;
-    if (instances.given_index) {
-        instances.index.assign(arrays.index, arrays.index + arrays.index_rows);
-        instances.count = instances.index.size();
-    }
-    if (instances.given_matrices) {
-        const std::size_t rows = arrays.matrix_rows;
-        instances.matrices.resize(16 * rows);
-        if (count_beyond(arrays.matrices, 16 * rows, COORDINATE_LIMIT, instances.matrices.data()) != 0) {
-            refuse(std::string("instance_matrices must be finite and within ") + COORDINATE_LIMIT_TEXT);
-        }
-        if (instances.given_index && rows != instances.count) {
-            refuse("instance_index and instance_matrices must have one row per instance");
-        }
-        instances.count = rows;
-    }
-    if (!instances.given_index && instances.count != mesh_count) {
-        refuse("without instance_index there is one instance per mesh");
-    }
-    for (std::size_t i = 0; i < instances.count; i++) {
-        if (instances.given_index && !indexes(instances.index[i], mesh_count)) {
-            refuse("instance_index names a mesh out of range at instance " + std::to_string(i));
-        }
-        const double* m = instances.matrix(i);
-        if (m[12] != 0.0 || m[13] != 0.0 || m[14] != 0.0 || m[15] != 1.0) {
-            refuse("instance_matrices must be affine: the last row of instance " + std::to_string(i) +
-                   " is not [0, 0, 0, 1]");
-        }
-        if (rigid && !is_rigid(m)) {
-            refuse("instance_matrices must be rigid: instance " + std::to_string(i) +
-                   " rotates by a matrix that isn't a rotation");
-        }
-    }
-    return instances;
 }
 
 // `rows` faces of 3 int64 indices, as a door found them, copied as the index
@@ -512,15 +476,37 @@ inline void run_ranges(std::size_t count, void (*body)(void* context, std::size_
 
 // `body(from, to)` over [0, count) for a copy with no Stop to poll (a
 // device's rays copied into a chunk, its answers widened into the caller's
-// columns), in ranges of at least 4096 items: a few bytes copied an item,
-// which one at a time is too little to be worth a claim. A copy the caller
-// finishes in a fraction of a millisecond wakes nobody
+// columns), in ranges of at least `block` items, by default 4096: a few bytes
+// copied an item, which one at a time is too little to be worth a claim. One
+// block or less is the caller's plain loop, and a copy the caller finishes in
+// a fraction of a millisecond wakes nobody
 template <typename Body>
-void in_blocks(std::size_t count, const Body& body) {
-    constexpr std::size_t BLOCK = 4096;
-    const std::exception_ptr error = parallel::for_each_range(count, body, parallel::ItemCost::Measured, BLOCK);
+void in_blocks(std::size_t count, const Body& body, std::size_t block = 4096) {
+    if (count <= block) {
+        if (count != 0) {  // of nothing, a caller's arrays may be null
+            body(std::size_t{0}, count);
+        }
+        return;
+    }
+    const std::exception_ptr error = parallel::for_each_range(count, body, parallel::ItemCost::Measured, block);
     if (error) {
         std::rethrow_exception(error);
+    }
+}
+
+// `in_blocks` for a body that copies its range of a caller's arrays, checks the
+// copy (another thread may write the arrays during the call) and refuses the
+// first bad item of it. Which range refuses first is the schedule's, so on any
+// refusal the plain loop runs again from the start, and refuses what it always
+// would: the first bad item there is, on any schedule. Should the caller's
+// array have been put right by then, the first refusal stands
+template <typename Body>
+void check_in_blocks(std::size_t count, const Body& body, std::size_t block = 4096) {
+    try {
+        in_blocks(count, body, block);
+    } catch (const std::invalid_argument&) {
+        body(std::size_t{0}, count);
+        throw;
     }
 }
 
@@ -649,6 +635,62 @@ std::size_t count_beyond_in_parallel(const T* values, std::size_t count, double 
     return beyond.load(std::memory_order_relaxed);
 }
 
+// How many instances a query's arrays name, each given one a row per instance
+inline std::size_t count_instances(const InstanceArrays& arrays, std::size_t mesh_count) {
+    const std::size_t count = arrays.given_index ? arrays.index_rows : mesh_count;
+    if (arrays.given_matrices && arrays.matrix_rows != count) {
+        refuse(arrays.given_index ? "instance_index and instance_matrices must have one row per instance"
+                                  : "without instance_index there is one instance per mesh");
+    }
+    return count;
+}
+
+// Instance `i` read: its transform copied into the 16 of `matrix`, its mesh
+// returned, and only the copies checked, the one place any of this is. Values
+// finite and bounded, the mesh in range and a last row of [0, 0, 0, 1].
+// Whether it may be inverted, or is a rotation, is checked where that matters
+inline std::size_t read_instance(const InstanceArrays& arrays, std::size_t i, std::size_t mesh_count, double* matrix) {
+    const auto mesh = arrays.given_index ? arrays.index[i] : static_cast<std::int64_t>(i);
+    const double* given = arrays.given_matrices ? arrays.matrices + (16 * i) : IDENTITY_TRANSFORM;
+    if (count_beyond(given, 16, COORDINATE_LIMIT, matrix) != 0) {
+        refuse(std::string("instance_matrices must be finite and within ") + COORDINATE_LIMIT_TEXT);
+    }
+    if (!indexes(mesh, mesh_count)) {
+        refuse("instance_index names a mesh out of range at instance " + std::to_string(i));
+    }
+    if (matrix[12] != 0.0 || matrix[13] != 0.0 || matrix[14] != 0.0 || matrix[15] != 1.0) {
+        refuse("instance_matrices must be affine: the last row of instance " + std::to_string(i) +
+               " is not [0, 0, 0, 1]");
+    }
+    return static_cast<std::size_t>(mesh);
+}
+
+// A query's instances read into arrays of their own, for a scene that keeps
+// them. A query that only places them reads each as it does (collision.cpp)
+inline Instances read_instances(const InstanceArrays& arrays, std::size_t mesh_count) {
+    Instances instances;
+    instances.given_index = arrays.given_index;
+    instances.given_matrices = arrays.given_matrices;
+    instances.count = count_instances(arrays, mesh_count);
+    instances.index.resize(arrays.given_index ? instances.count : 0);
+    instances.matrices.resize(arrays.given_matrices ? 16 * instances.count : 0);
+    constexpr std::size_t BLOCK = 256;  // a few microseconds of them
+    check_in_blocks(
+        instances.count,
+        [&](std::size_t from, std::size_t to) {
+            double unused[16] = {};
+            for (std::size_t i = from; i < to; i++) {
+                double* matrix = arrays.given_matrices ? elements(instances.matrices) + (16 * i) : unused;
+                const std::size_t mesh = read_instance(arrays, i, mesh_count, matrix);
+                if (arrays.given_index) {
+                    elements(instances.index)[i] = static_cast<std::int64_t>(mesh);
+                }
+            }
+        },
+        BLOCK);
+    return instances;
+}
+
 // -- What each part's unit does (src/NAME.cpp), as src/trimkit.cpp calls it --
 
 // triangulate.cpp: the triangles of a polygon whose first ring is its shell
@@ -734,10 +776,9 @@ std::vector<ConvexHullMesh> decompose_mesh(const double* vertices, std::size_t v
                                            const parallel::Stop& stop);
 
 // collision.cpp: meshes built once into coal's hierarchies (and a convex
-// shape for each declared convex), then placed rigidly by each query's own
-// `Instances` (read rigid, against size()) and tested or measured in pairs
-// on the pool. A query's `pairs` are 2 a row, or none for every pair; each
-// polls `stop` between ranges (Stopped once it says to stop)
+// shape for each declared convex), then placed by each query's own instances,
+// refused unless rigid, and tested or measured in pairs on the pool. Each query polls `stop` between ranges (Stopped once it says
+// to stop)
 struct CollisionMeshInput {
     const double* vertices;  // `vertex_count` rows of x, y, z
     std::size_t vertex_count;
@@ -757,29 +798,28 @@ struct CollisionRow {
     double normal[3];
 };
 // An answer's rows as the columns a door returns: pairs and faces 2 a row,
-// distances 1, points 6 (two corners of 3) and normals 3
+// distances 1, points 6 (two corners of 3) and normals 3. Each row is put
+// once, by whichever thread found it, so none is filled first
 struct CollisionColumns {
-    std::vector<std::int64_t> pairs;
-    std::vector<std::int64_t> faces;
-    std::vector<double> distances;
-    std::vector<double> points;
-    std::vector<double> normals;
-};
-inline CollisionColumns collision_columns(const std::vector<Unset<CollisionRow>>& rows) {
-    const std::size_t count = rows.size();
-    CollisionColumns columns{std::vector<std::int64_t>(2 * count), std::vector<std::int64_t>(2 * count),
-                             std::vector<double>(count), std::vector<double>(6 * count),
-                             std::vector<double>(3 * count)};
-    for (std::size_t r = 0; r < count; r++) {
-        const CollisionRow& found = rows[r].value;
-        std::copy_n(found.pair, 2, &columns.pairs[2 * r]);
-        std::copy_n(found.faces, 2, &columns.faces[2 * r]);
-        columns.distances[r] = found.distance;
-        std::copy_n(found.points, 6, &columns.points[6 * r]);
-        std::copy_n(found.normal, 3, &columns.normals[3 * r]);
+    std::vector<Unset<std::int64_t>> pairs;
+    std::vector<Unset<std::int64_t>> faces;
+    std::vector<Unset<double>> distances;
+    std::vector<Unset<double>> points;
+    std::vector<Unset<double>> normals;
+
+    explicit CollisionColumns(std::size_t rows = 0)
+        : pairs(2 * rows), faces(2 * rows), distances(rows), points(6 * rows), normals(3 * rows) {}
+
+    std::size_t size() const { return distances.size(); }
+
+    void put(std::size_t row, const CollisionRow& found) {
+        std::copy_n(found.pair, 2, elements(pairs) + (2 * row));
+        std::copy_n(found.faces, 2, elements(faces) + (2 * row));
+        elements(distances)[row] = found.distance;
+        std::copy_n(found.points, 6, elements(points) + (6 * row));
+        std::copy_n(found.normal, 3, elements(normals) + (3 * row));
     }
-    return columns;
-}
+};
 // Whether two triangles share a point, each three corners (x, y, z) in one
 // frame, by separating axes: two convex shapes are apart exactly when their
 // corners project to intervals that don't meet along some direction, and for
@@ -790,6 +830,13 @@ inline CollisionColumns collision_columns(const std::vector<Unset<CollisionRow>>
 // only for two with area. `collides` asks it of the triangles two meshes'
 // hierarchies bring together, and check/fuzz/collision.cpp of every pair
 bool triangles_share_a_point(const std::array<const double*, 3>& first, const std::array<const double*, 3>& second);
+// The pairs of instances a query names, as a door found them: `count` rows of
+// two int64 at `rows`, their values not yet looked at. Copied once by the
+// query, which checks and reads only the copy
+struct InstancePairs {
+    const std::int64_t* rows;
+    std::size_t count;
+};
 class CollisionMesh;  // one mesh's hierarchy and convex shape, collision.cpp's own
 class CollisionMeshes {
 public:
@@ -806,21 +853,20 @@ public:
     // a mesh as it was given, from the model's own copy: 3 a row each
     void as_given(std::size_t mesh, std::vector<double>* vertices, std::vector<std::int64_t>* faces) const;
     // the box each instance is culled by, minimum then maximum corner
-    std::vector<double> boxes(const Instances& instances) const;
+    std::vector<Unset<double>> boxes(const InstanceArrays& instances) const;
     // the pairs that touch or come within `margin`, the given ones in order
     // or by default each i < j in ascending order, into `touching` (2 a
     // row); or with `contacts`, up to `maximum_contacts` rows a pair into it
     // instead. Refuses a margin past COORDINATE_LIMIT or negative, a
     // maximum_contacts below 1, and pairs out of range or naming one twice
-    void collides(const Instances& instances, const std::optional<std::vector<std::int64_t>>& pairs, double margin,
+    void collides(const InstanceArrays& instances, const std::optional<InstancePairs>& pairs, double margin,
                   std::int64_t maximum_contacts, const parallel::Stop& stop, std::vector<Unset<std::int64_t>>* touching,
-                  std::vector<Unset<CollisionRow>>* contacts) const;
+                  CollisionColumns* contacts) const;
     // one row per pair, by default every i < j in numpy.triu_indices order:
     // past `upper_bound` infinitely far, with -1 faces and NaN points and
     // normal. Refuses an upper_bound not positive, and pairs as `collides`
-    std::vector<Unset<CollisionRow>> distances(const Instances& instances,
-                                               const std::optional<std::vector<std::int64_t>>& pairs,
-                                               double upper_bound, const parallel::Stop& stop) const;
+    CollisionColumns distances(const InstanceArrays& instances, const std::optional<InstancePairs>& pairs,
+                               double upper_bound, const parallel::Stop& stop) const;
 
 private:
     std::vector<std::unique_ptr<CollisionMesh>> meshes_;

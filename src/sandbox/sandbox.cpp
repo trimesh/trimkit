@@ -14,6 +14,16 @@
 // exhausted) is RuntimeError; running out of memory, the guest's 4 GB or what
 // the system has, is std::bad_alloc.
 //
+// Why draco is in here: it parses files from strangers, and its decoder has a
+// record of memory bugs. OSS-Fuzz filed at least 79 reports against it
+// (github.com/google/draco/issues, "OSS-Fuzz issue" in the title), heap and
+// stack overflows and uses after free among them (osv.dev, OSS-Fuzz's draco),
+// and #1102, #1105 and #1169 were still open in 2026. meshopt's decoders are
+// not in here: they are small, written for untrusted input (meshoptimizer.h),
+// fuzzed by OSS-Fuzz, and ran 2.5 to 8 times slower sandboxed. A separate
+// locked-down process came first: it needed another lock-down on every system,
+// about 1 ms a call to start, and a host that lets programs start.
+//
 // WebAssembly is little-endian, and the host writes and reads the guest's
 // memory in its own byte order: src/trimkit.cpp refuses big-endian machines.
 //

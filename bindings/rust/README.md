@@ -1,32 +1,24 @@
 # trimkit
 
-Rust bindings to [trimkit](https://github.com/trimesh/trimkit): rays and boxes
-(tinybvh), collisions and distances (coal), convex decomposition (V-HACD),
-simplification and glTF compression (meshoptimizer, draco), UV atlases
-(xatlas), polygon triangulation (earcut, CDT), marching cubes and SVG path
-data. The C++ is compiled into the crate, and runs on every core.
+`trimkit` is an experimental packaging effort to make a single MIT-compatible package bundling a subset of stable, lightweight C/C++ [trimesh](https://github.com/mikedh/trimesh) dependencies. This is *not* a mesh library: it is a single "kit" for functional questions a mesh library might ask. It provides bindings to mature, stable implementations of iterative algorithms that are not vectorizable and untenably slow in Python, like quadric edge collapse, collisions, marching cubes, and ray checks.
+
+The Rust interface is `nalgebra` based, here's an example:
 
 ```rust
 use trimkit::Boxes;
 use trimkit::nalgebra::Point2;
 
-let tree = Boxes::new(&[
-    [Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)],
-    [Point2::new(2.0, 2.0), Point2::new(3.0, 3.0)],
-])?;
-assert_eq!(tree.intersection(&[Point2::new(0.5, 0.5), Point2::new(2.5, 2.5)])?, [0, 1]);
-# Ok::<(), trimkit::Error>(())
+fn main() -> trimkit::Result<()> {
+    // two 2D boxes, each its lowest then its highest corner, built into a tree once
+    let tree =
+        Boxes::new(&[[Point2::new(0.0, 0.0), Point2::new(1.0, 1.0)], [Point2::new(2.0, 2.0), Point2::new(3.0, 3.0)]])?;
+    let overlapping = tree.intersection(&[Point2::new(0.5, 0.5), Point2::new(2.5, 2.5)])?;
+    // a point is a box with no size
+    let point = Point2::new(3.5, 3.0);
+    let nearest = tree.nearest(&[point, point], 1)?;
+    println!("overlapping {overlapping:?}, nearest {} at {}", nearest[0].index, nearest[0].distance);
+    Ok(())
+}
 ```
 
-Points and vectors are nalgebra's, re-exported as `trimkit::nalgebra`, faces
-are `[usize; 3]`, and every function is the Python package's of the same name.
-Answers are plain `Vec`s, of structs where a row has several fields, such as
-`RayHit` and `CollisionContact`.
-
-Building needs clang 19 to 22, or Xcode's clang 16 to 17: name another in `CXX`
-and `CC`. A call runs some of its work on the calling thread, so the deepest
-(`decompose`, `parametrize`) want a stack of 2 MiB, which the main thread and
-`std::thread`'s default have.
-
-The crate is MIT licensed, and compiles in code under the licenses in its
-`licenses/` directory, all permissive; Eigen's MPL-2.0 files are unmodified.
+`trimkit` offers lowest common denominator interfaces to [coal](https://github.com/coal-library/coal) for collision detection, [tinybvh](https://github.com/jbikker/tinybvh) for ray checks and AABB queries, [earcut.hpp](https://github.com/mapbox/earcut.hpp) for polygon tessellation, [VHACD](https://github.com/kmammou/v-hacd) for convex decomposition, [meshoptimizer](https://github.com/zeux/meshoptimizer) for mesh simplification, [xatlas](https://github.com/jpcy/xatlas) for UV atlases, [draco](https://github.com/google/draco) for buffer compression, and a hand rolled SVG path string to buffer parser.

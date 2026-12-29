@@ -403,7 +403,7 @@ trimkit::InstanceArrays view_instances(const DoorArrayDescriptor* matrices, cons
         arrays.index_rows = read_index.shape[0];
     }
     if (given(matrices)) {
-        // their values are checked as they are copied (read_instances)
+        // their values are checked as they are copied (read_instance)
         const DoorArray read_matrices = view<double>(matrices, {-1, 4, 4}, "instance_matrices");
         arrays.given_matrices = true;
         arrays.matrices = read_matrices.values<double>();
@@ -879,8 +879,7 @@ std::int32_t trimkit_ray_scene_new(const DoorArrayDescriptor* meshes, std::uint3
         }
         auto scene = std::make_unique<DoorRayScene>(std::move(inputs));
         // the default instances, each mesh once where it is, placed now
-        scene->last = scene->meshes.place(
-            trimkit::read_instances(trimkit::InstanceArrays{}, scene->meshes.size(), /*rigid=*/false));
+        scene->last = scene->meshes.place(trimkit::read_instances(trimkit::InstanceArrays{}, scene->meshes.size()));
         add_object(reply, std::move(scene));
     });
 }
@@ -901,7 +900,7 @@ std::shared_ptr<const trimkit::RayTopLevel> top_level(DoorRayScene& scene, const
         return last;
     }
     std::shared_ptr<const trimkit::RayTopLevel> built =
-        scene.meshes.place(trimkit::read_instances(arrays, scene.meshes.size(), /*rigid=*/false));
+        scene.meshes.place(trimkit::read_instances(arrays, scene.meshes.size()));
     {
         const trimkit::Exclusively hold(scene.last_word);
         last = std::exchange(scene.last, built);  // the one replaced, freed once let go
@@ -918,7 +917,7 @@ std::int32_t trimkit_ray_scene_boxes(DoorHandle handle, const DoorArrayDescripto
     return answer([&](DoorReply& reply) {
         const DoorRayScene& scene = object_of<DoorRayScene>(handle, "RayScene");
         reply.add_rows(scene.meshes.boxes(trimkit::read_instances(view_instances(instance_matrices, instance_index),
-                                                                  scene.meshes.size(), /*rigid=*/false)),
+                                                                  scene.meshes.size())),
                        {2, 3});
     });
 }
@@ -1270,22 +1269,20 @@ std::int32_t trimkit_collision_scene_new(const DoorArrayDescriptor* meshes, std:
 
 namespace {
 
-// A query's rigid instances, and the pairs it names, (p, 2) int64, or every
-// pair when not given, copied for the unit to check the copy
+// A query's instances, and the pairs it names, (p, 2) int64, or every pair
+// when not given, viewed for the unit to copy
 struct DoorCollisionQuery {
-    trimkit::Instances instances;
-    std::optional<std::vector<std::int64_t>> pairs;
+    trimkit::InstanceArrays instances;
+    std::optional<trimkit::InstancePairs> pairs;
 };
 
-DoorCollisionQuery read_collision_query(const trimkit::CollisionMeshes& meshes,
-                                        const DoorArrayDescriptor* instance_matrices,
+DoorCollisionQuery read_collision_query(const DoorArrayDescriptor* instance_matrices,
                                         const DoorArrayDescriptor* instance_index, const DoorArrayDescriptor* pairs) {
     DoorCollisionQuery query;
-    query.instances = trimkit::read_instances(view_instances(instance_matrices, instance_index), meshes.size(),
-                                              /*rigid=*/true);
+    query.instances = view_instances(instance_matrices, instance_index);
     if (given(pairs)) {
         const DoorArray rows = read<std::int64_t>(pairs, {-1, 2}, "pairs");
-        query.pairs.emplace(rows.values<std::int64_t>(), rows.values<std::int64_t>() + rows.size);
+        query.pairs = trimkit::InstancePairs{rows.values<std::int64_t>(), rows.shape[0]};
     }
     return query;
 }
@@ -1293,11 +1290,11 @@ DoorCollisionQuery read_collision_query(const trimkit::CollisionMeshes& meshes,
 // what a query found, one row each: pairs (k, 2) int64, faces (k, 2) int64,
 // distances (k,) float64, points (k, 2, 3) float64 and normals (k, 3)
 // float64, as Python's CollisionResult holds them
-void add_collision_rows(DoorReply& reply, const std::vector<trimkit::Unset<trimkit::CollisionRow>>& rows) {
-    trimkit::CollisionColumns columns = trimkit::collision_columns(rows);
+void add_collision_rows(DoorReply& reply, trimkit::CollisionColumns columns) {
+    const std::size_t rows = columns.size();
     reply.add_rows(std::move(columns.pairs), {2});
     reply.add_rows(std::move(columns.faces), {2});
-    reply.add(std::move(columns.distances), {rows.size()});
+    reply.add(std::move(columns.distances), {rows});
     reply.add_rows(std::move(columns.points), {2, 3});
     reply.add_rows(std::move(columns.normals), {3});
 }
@@ -1310,7 +1307,7 @@ std::int32_t trimkit_collision_scene_boxes(DoorHandle handle, const DoorArrayDes
                                            const DoorArrayDescriptor* instance_index) {
     return answer([&](DoorReply& reply) {
         const trimkit::CollisionMeshes& meshes = object_of<trimkit::CollisionMeshes>(handle, "CollisionScene");
-        const DoorCollisionQuery query = read_collision_query(meshes, instance_matrices, instance_index, nullptr);
+        const DoorCollisionQuery query = read_collision_query(instance_matrices, instance_index, nullptr);
         reply.add_rows(meshes.boxes(query.instances), {2, 3});
     });
 }
@@ -1325,13 +1322,13 @@ std::int32_t trimkit_collision_scene_collides(DoorHandle handle, const DoorArray
                                               std::int32_t return_distance, std::int32_t maximum_contacts) {
     return answer([&](DoorReply& reply) {
         const trimkit::CollisionMeshes& meshes = object_of<trimkit::CollisionMeshes>(handle, "CollisionScene");
-        const DoorCollisionQuery query = read_collision_query(meshes, instance_matrices, instance_index, pairs);
+        const DoorCollisionQuery query = read_collision_query(instance_matrices, instance_index, pairs);
         std::vector<trimkit::Unset<std::int64_t>> touching;
-        std::vector<trimkit::Unset<trimkit::CollisionRow>> contacts;
+        trimkit::CollisionColumns contacts;
         meshes.collides(query.instances, query.pairs, margin, maximum_contacts, NEVER_STOP, &touching,
                         return_distance != 0 ? &contacts : nullptr);
         if (return_distance != 0) {
-            add_collision_rows(reply, contacts);
+            add_collision_rows(reply, std::move(contacts));
         } else {
             reply.add_rows(std::move(touching), {2});
         }
@@ -1347,7 +1344,7 @@ std::int32_t trimkit_collision_scene_distances(DoorHandle handle, const DoorArra
                                                const DoorArrayDescriptor* pairs, double upper_bound) {
     return answer([&](DoorReply& reply) {
         const trimkit::CollisionMeshes& meshes = object_of<trimkit::CollisionMeshes>(handle, "CollisionScene");
-        const DoorCollisionQuery query = read_collision_query(meshes, instance_matrices, instance_index, pairs);
+        const DoorCollisionQuery query = read_collision_query(instance_matrices, instance_index, pairs);
         add_collision_rows(reply, meshes.distances(query.instances, query.pairs, upper_bound, NEVER_STOP));
     });
 }

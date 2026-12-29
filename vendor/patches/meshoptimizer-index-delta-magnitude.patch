@@ -1,6 +1,6 @@
 kind: fix
 
-upstream: not yet reported to meshoptimizer (master 2111560a8 still has it).
+upstream: not yet reported to meshoptimizer (master 67a14bf48 still has it).
 
 meshopt_encodeIndexSequence picks its baseline from the magnitude of the
 index's delta, taken as `cd < 0 ? -cd : cd` on an int: when two indices are

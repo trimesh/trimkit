@@ -5,8 +5,8 @@
 //     writing nothing past the view (ASan sees any other write)
 //   - what is encoded decodes back: attributes and indices exactly, at vertex
 //     codec version 0 (ours) and 1 (upstream's own encoder), triangles each
-//     the same up to which vertex starts it, in the same order; and INDICES
-//     under 2**29 are never refused
+//     the same up to which vertex starts it, in the same order; INDICES under
+//     2**29 are never refused, and TRIANGLES exactly when an index is 2**32 - 1
 // What each filter decodes to is check/tests/test_meshoptimizer.py's, exactly
 #include "../../src/trimkit.hpp"
 
@@ -90,12 +90,21 @@ void round_trip_codecs(FuzzedDataProvider& input) {
     }
     const MeshoptLayout layout{static_cast<std::int64_t>(count), static_cast<std::int64_t>(stride),
                                static_cast<std::int64_t>(mode), 0};
+    bool holds_largest = false;
+    for (std::size_t i = 0; mode == MeshoptMode::TRIANGLES && stride == 4 && i < count; i++) {
+        std::uint32_t index = 0;
+        std::memcpy(&index, rows.data() + (4 * i), 4);
+        holds_largest = holds_largest || index == 0xFFFFFFFF;
+    }
     std::vector<std::vector<std::uint8_t>> encodings(1);
     if (trimkit::meshopt_encode_view(rows.data(), layout, &encodings[0]) != nullptr) {
-        if (mode != MeshoptMode::INDICES || stride != 4 || narrow) {
+        if (!holds_largest && (mode != MeshoptMode::INDICES || stride != 4 || narrow)) {
             __builtin_trap();
         }
         return;
+    }
+    if (holds_largest) {
+        __builtin_trap();
     }
     if (mode == MeshoptMode::ATTRIBUTES) {
         // version 1, which a glTF may carry under KHR_meshopt_compression and this decodes too

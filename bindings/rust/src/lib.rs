@@ -26,10 +26,23 @@
 //!
 //! Every object is `Send` and `Sync`: a scene never changes after it is built,
 //! so threads may share one, and each query names its own instances.
+//!
+//! # Building
+//!
+//! The C++ is compiled by clang 19 to 22, or Xcode's clang 16 to 17: name
+//! another in `CXX` and `CC`. A call runs some of its work on the calling
+//! thread, so the deepest (`decompose`, `parametrize`) want a stack of 2 MiB,
+//! which the main thread and `std::thread`'s default have. meshoptimizer's C
+//! functions (`meshopt_*`) are linked into your program, so one that links its
+//! own copy too, such as through the `meshopt` crate, may get duplicate symbols.
+//!
+//! The crate compiles in code under the licenses in its `licenses/` directory,
+//! all permissive but the MPL-2.0 of Eigen and CDT, whose files are unmodified.
 
 use std::borrow::Cow;
 use std::fmt;
 
+use bytemuck::{CheckedBitPattern, Pod};
 pub use nalgebra;
 use nalgebra::{Matrix4, Point, Point2, Point3, Vector3};
 
@@ -58,9 +71,8 @@ struct Descriptor {
 }
 const _: () = assert!(size_of::<Descriptor>() == if size_of::<usize>() == 4 { 28 } else { 56 });
 
-// A type an array may hold, by the door's number for it (DoorDtype): any bits
-// are a valid one, but for bool's, which are checked
-trait Element: Copy {
+// A type an array may hold, by the door's number for it (DoorDtype)
+trait Element: CheckedBitPattern {
     const DTYPE: u8;
 }
 macro_rules! elements {
@@ -72,31 +84,16 @@ impl Element for usize {
     const DTYPE: u8 = if size_of::<usize>() == 8 { 8 } else { 5 };
 }
 
-/// A value that is f64s in a row, as nalgebra lays out its points and vectors.
-///
-/// # Safety
-///
-/// Implemented only for types that are exactly that.
-unsafe trait Coordinates: Copy {}
-// SAFETY: a Point<f64, D> is D f64s (repr(C) of an array)
-unsafe impl<const D: usize> Coordinates for Point<f64, D> {}
-// SAFETY: a Vector3<f64> is 3 f64s
-unsafe impl Coordinates for Vector3<f64> {}
-// SAFETY: N of them in a row
-unsafe impl<T: Coordinates, const N: usize> Coordinates for [T; N] {}
-
-// values as the f64s they are
-fn floats<T: Coordinates>(values: &[T]) -> &[f64] {
-    // SAFETY: Coordinates are f64s in a row
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values) / size_of::<f64>()) }
+// points or vectors, or arrays of them, as the f64s they are
+fn floats<T: Pod>(values: &[T]) -> &[f64] {
+    bytemuck::cast_slice(values)
 }
 
 // indices as the door's int64s: the same bytes on 64-bit targets, where one
 // past i64::MAX reads as negative and is refused, copied on others
 fn int64(values: &[usize]) -> Cow<'_, [i64]> {
     if size_of::<usize>() == 8 {
-        // SAFETY: usize and i64 have one size and alignment here
-        Cow::Borrowed(unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len()) })
+        Cow::Borrowed(bytemuck::cast_slice(values))
     } else {
         Cow::Owned(values.iter().map(|&v| v as i64).collect())
     }
@@ -181,23 +178,15 @@ impl Reply {
         if d.byte_length == 0 {
             return &[];
         }
-        assert!(d.data.is_multiple_of(align_of::<T>()), "the door's alignment");
-        if T::DTYPE == <bool as Element>::DTYPE {
-            // SAFETY: the door's array, alive until this thread's next call
-            let bytes = unsafe { std::slice::from_raw_parts(d.data as *const u8, d.byte_length) };
-            assert!(bytes.iter().all(|&b| b <= 1), "the door's bools");
-        }
-        // SAFETY: the door's array of Ts, alive until this thread's next call
-        unsafe { std::slice::from_raw_parts(d.data as *const T, d.byte_length / size_of::<T>()) }
+        // SAFETY: the door's array, alive until this thread's next call
+        let bytes = unsafe { std::slice::from_raw_parts(d.data as *const u8, d.byte_length) };
+        // refuses a wrong alignment or length, and a bool that is neither 0 nor 1
+        bytemuck::checked::cast_slice(bytes)
     }
 
     // array `i`'s rows of float64 as Ts
-    fn rows<T: Coordinates>(&self, i: usize) -> Vec<T> {
-        let values = self.slice::<f64>(i);
-        let width = size_of::<T>() / size_of::<f64>();
-        assert!(values.len().is_multiple_of(width), "the door's shape");
-        // SAFETY: f64s viewed as the Coordinates they are rows of
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<T>(), values.len() / width) }.to_vec()
+    fn rows<T: Pod>(&self, i: usize) -> Vec<T> {
+        bytemuck::cast_slice(self.slice::<f64>(i)).to_vec()
     }
 
     // array `i`'s int64 indices
@@ -330,7 +319,7 @@ pub struct RayHit {
 }
 
 // rays' origins or directions: one row each, or one for every ray
-fn ray_rows<T: Coordinates>(values: &[T]) -> Descriptor {
+fn ray_rows<T: Pod>(values: &[T]) -> Descriptor {
     let values = floats(values);
     if values.len() == 3 { describe(values, &[3]) } else { describe(values, &[values.len() / 3, 3]) }
 }
@@ -971,7 +960,9 @@ pub mod exchange {
         Color = 4,
     }
 
-    /// Compress a glTF bufferView of elements of `stride` bytes.
+    /// Compress a glTF bufferView of elements of `stride` bytes. What the codec
+    /// can't hold is an error: `Indices` with a jump of 2^30 or more between
+    /// neighbours, and `Triangles` with an index of 2^32 - 1.
     pub fn meshopt_encode(view: &[u8], stride: usize, mode: MeshoptMode) -> Result<Vec<u8>> {
         let descriptor = describe(view, &[view.len() / stride.max(1), stride]);
         // SAFETY: a descriptor of a live array

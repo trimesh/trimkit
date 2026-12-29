@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -150,8 +151,7 @@ using trimkit::CollisionRow;
 struct Placed {
     const CollisionMesh* mesh = nullptr;
     coal::Transform3s transform;
-    std::array<double, 6> box{};     // (center, half extent) per axis, as the culls test it
-    trimkit::PointBounds corners{};  // the same box as its two corners, exactly as computed
+    std::array<double, 6> box{};  // (center, half extent) per axis, as the culls test it
 };
 
 // what a cull pads a placed box by: BOX_SLACK of its farthest coordinate,
@@ -702,22 +702,6 @@ void distance_pair(const Placed& a, const Placed& b, const coal::DistanceRequest
     write_witness(swapped, result.b1, result.b2, result.nearest_points, result.normal, measured, row);
 }
 
-// The instances of pair `p`: row p of `rows`, or with no rows, the p-th
-// i < j in numpy.triu_indices order, where row i of those starts at starts[i]
-void pair_at(const std::int64_t* rows, const std::vector<std::size_t>& starts, std::size_t p, std::size_t* first,
-             std::size_t* second) {
-    if (rows != nullptr) {
-        *first = static_cast<std::size_t>(rows[2 * p]);
-        *second = static_cast<std::size_t>(rows[(2 * p) + 1]);
-        return;
-    }
-    // the last row starting at or before p (rows that hold no pairs start
-    // where the next does, and upper_bound passes them)
-    const auto row = std::upper_bound(starts.begin(), starts.end(), p) - starts.begin() - 1;
-    *first = static_cast<std::size_t>(row);
-    *second = *first + 1 + (p - starts[*first]);
-}
-
 // collects every pair of objects whose boxes overlap, as (lower, higher) instance rows
 struct Candidates final : coal::CollisionCallBackBase {
     std::vector<std::array<std::int64_t, 2>> pairs;
@@ -730,93 +714,130 @@ struct Candidates final : coal::CollisionCallBackBase {
     }
 };
 
-// Where each instance places its mesh. Each box bounds the mesh twice,
-// carried into the scene by rotating each center and taking half extents
-// through the absolute values of the rotated axes (Arvo): from the vertices'
-// box, and from the hierarchy's root oriented box. Either bounds it, so
-// their overlap does: the oriented box is far tighter for a mesh lying
+// The scene's box around `mesh` as `pose` places it. Its box bounds
+// the mesh twice, carried into the scene by rotating each center and taking
+// half extents through the absolute values of the rotated axes (Arvo): from
+// the vertices' box, and from the hierarchy's root oriented box. Either bounds
+// it, so their overlap does: the oriented box is far tighter for a mesh lying
 // diagonally in its own frame, and looser for a cube, whose principal axes
 // are arbitrary
-std::vector<Placed> place(const std::vector<std::unique_ptr<CollisionMesh>>& meshes,
-                          const trimkit::Instances& instances) {
-    std::vector<Placed> placed(instances.count);
-    for (std::size_t i = 0; i < instances.count; i++) {
-        const double* m = instances.matrix(i);
-        const CollisionMesh* mesh = meshes[instances.mesh(i)].get();
-        coal::Matrix3s rotation;
-        coal::Vec3s translation;
-        for (Eigen::Index r = 0; r < 3; r++) {
-            for (Eigen::Index c = 0; c < 3; c++) {
-                rotation(r, c) = m[(4 * r) + c];
-            }
-            translation[r] = m[(4 * r) + 3];
-        }
-        // a mesh without faces never touches anything: a point where it is placed
-        trimkit::PointBounds corners = {{translation[0], translation[1], translation[2]},
-                                        {translation[0], translation[1], translation[2]}};
-        if (!mesh->empty()) {
-            // The vertices' box carried corner by corner, as tinybvh carries
-            // a ray scene's: a box rebuilt from a center and half extent
-            // loses its small end beside a far one ([-1, 1e17] would start
-            // at 0), and an identity placement here is exact. Then narrowed
-            // by the oriented root box, which coal holds as a center and half
-            // extent, so it is padded by its own rounding first
-            const trimkit::PointBounds& vertex = mesh->corners();
-            const coal::OBB& oriented = mesh->bounds();
-            const coal::Vec3s oriented_center = (rotation * oriented.To) + translation;
-            const coal::Matrix3s oriented_axes = rotation * oriented.axes;
-            for (Eigen::Index r = 0; r < 3; r++) {
-                double low = translation[r];
-                double high = translation[r];
-                for (Eigen::Index c = 0; c < 3; c++) {
-                    const double from = rotation(r, c) * vertex.lowest[c];
-                    const double to = rotation(r, c) * vertex.highest[c];
-                    low += std::min(from, to);
-                    high += std::max(from, to);
-                }
-                const double oriented_half = oriented_axes.row(r).cwiseAbs().dot(oriented.extent);
-                const double rounding = trimkit::BOX_SLACK * (std::abs(oriented_center[r]) + oriented_half);
-                const auto axis = static_cast<std::size_t>(r);
-                corners.lowest[axis] = std::max(oriented_center[r] - oriented_half - rounding, low);
-                corners.highest[axis] = std::min(oriented_center[r] + oriented_half + rounding, high);
-            }
-            trimkit::refuse_placed_beyond(corners.lowest, corners.highest, i);
-        }
-        std::array<double, 6> box{};
-        trimkit::center_half(corners.lowest, corners.highest, box.data());
-        placed[i] = {mesh, coal::Transform3s(rotation, translation), box, corners};
+trimkit::PointBounds box_around(const CollisionMesh& mesh, const coal::Transform3s& pose) {
+    const coal::Matrix3s& rotation = pose.getRotation();
+    const coal::Vec3s& translation = pose.getTranslation();
+    // a mesh without faces never touches anything: a point where it is placed
+    trimkit::PointBounds corners = {{translation[0], translation[1], translation[2]},
+                                    {translation[0], translation[1], translation[2]}};
+    if (mesh.empty()) {
+        return corners;
     }
+    // The vertices' box carried corner by corner, as tinybvh carries
+    // a ray scene's: a box rebuilt from a center and half extent
+    // loses its small end beside a far one ([-1, 1e17] would start
+    // at 0), and an identity placement here is exact. Then narrowed
+    // by the oriented root box, which coal holds as a center and half
+    // extent, so it is padded by its own rounding first
+    const trimkit::PointBounds& vertex = mesh.corners();
+    const coal::OBB& oriented = mesh.bounds();
+    const coal::Vec3s oriented_center = (rotation * oriented.To) + translation;
+    const coal::Matrix3s oriented_axes = rotation * oriented.axes;
+    for (Eigen::Index r = 0; r < 3; r++) {
+        double low = translation[r];
+        double high = translation[r];
+        for (Eigen::Index c = 0; c < 3; c++) {
+            const double from = rotation(r, c) * vertex.lowest[c];
+            const double to = rotation(r, c) * vertex.highest[c];
+            low += std::min(from, to);
+            high += std::max(from, to);
+        }
+        const double oriented_half = oriented_axes.row(r).cwiseAbs().dot(oriented.extent);
+        const double rounding = trimkit::BOX_SLACK * (std::abs(oriented_center[r]) + oriented_half);
+        const auto axis = static_cast<std::size_t>(r);
+        corners.lowest[axis] = std::max(oriented_center[r] - oriented_half - rounding, low);
+        corners.highest[axis] = std::min(oriented_center[r] + oriented_half + rounding, high);
+    }
+    return corners;
+}
+
+// `keep(i, mesh, pose, corners)` for every instance a query names, on the
+// pool: read, refused unless rigid, and placed, its box's corners in range.
+// Each is read as it is placed, never all of them copied first: beside what a
+// query keeps, that copy was enough for glibc to give the memory back after
+// every call and fault it all in again at the next (2026-12-29: 2,100 faults)
+template <typename Keep>
+void place_each(const std::vector<std::unique_ptr<CollisionMesh>>& meshes, const trimkit::InstanceArrays& instances,
+                std::size_t count, const Keep& keep) {
+    constexpr std::size_t BLOCK = 64;  // a few microseconds of them
+    trimkit::check_in_blocks(
+        count,
+        [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; i++) {
+                double m[16];
+                const CollisionMesh& mesh = *meshes[trimkit::read_instance(instances, i, meshes.size(), m)];
+                if (!trimkit::is_rigid(m)) {
+                    trimkit::refuse("instance_matrices must be rigid: instance " + std::to_string(i) +
+                                    " rotates by a matrix that isn't a rotation");
+                }
+                coal::Matrix3s rotation;
+                rotation << m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10];
+                const coal::Transform3s pose(rotation, coal::Vec3s(m[3], m[7], m[11]));
+                const trimkit::PointBounds corners = box_around(mesh, pose);
+                trimkit::refuse_placed_beyond(corners.lowest, corners.highest, i);
+                keep(i, mesh, pose, corners);
+            }
+        },
+        BLOCK);
+}
+
+// every instance placed, each made by the thread that places it
+std::vector<trimkit::Unset<Placed>> place_all(const std::vector<std::unique_ptr<CollisionMesh>>& meshes,
+                                              const trimkit::InstanceArrays& instances) {
+    std::vector<trimkit::Unset<Placed>> placed(trimkit::count_instances(instances, meshes.size()));
+    Placed* out = trimkit::elements(placed);
+    place_each(meshes, instances, placed.size(),
+               [&](std::size_t i, const CollisionMesh& mesh, const coal::Transform3s& pose,
+                   const trimkit::PointBounds& corners) {
+                   std::array<double, 6> box{};
+                   trimkit::center_half(corners.lowest, corners.highest, box.data());
+                   new (out + i) Placed{&mesh, pose, box};
+               });
     return placed;
 }
 
-// the instance pairs a query names, the caller's copy checked: each in
-// range before it is cast, so a 32-bit size_t never wraps one into it
-void check_pairs(const std::vector<std::int64_t>& pairs, std::size_t count) {
-    for (std::size_t p = 0; p < pairs.size() / 2; p++) {
-        const std::int64_t a = pairs[2 * p];
-        const std::int64_t b = pairs[(2 * p) + 1];
-        if (!trimkit::indexes(a, count) || !trimkit::indexes(b, count)) {
-            trimkit::refuse("pairs names an instance out of range at row " + std::to_string(p));
+// the pairs a query names of its `count` instances, copied and the copy
+// checked: each in range before it is cast, so a 32-bit size_t never wraps
+// one into it
+std::vector<trimkit::Unset<std::int64_t>> read_pairs(const trimkit::InstancePairs& pairs, std::size_t count) {
+    std::vector<trimkit::Unset<std::int64_t>> copy(2 * pairs.count);
+    std::int64_t* rows = trimkit::elements(copy);
+    trimkit::check_in_blocks(pairs.count, [&](std::size_t begin, std::size_t end) {
+        std::copy(pairs.rows + (2 * begin), pairs.rows + (2 * end), rows + (2 * begin));
+        for (std::size_t p = begin; p < end; p++) {
+            const std::int64_t a = rows[2 * p];
+            const std::int64_t b = rows[(2 * p) + 1];
+            if (!trimkit::indexes(a, count) || !trimkit::indexes(b, count)) {
+                trimkit::refuse("pairs names an instance out of range at row " + std::to_string(p));
+            }
+            if (a == b) {
+                trimkit::refuse("pairs names one instance twice at row " + std::to_string(p));
+            }
         }
-        if (a == b) {
-            trimkit::refuse("pairs names one instance twice at row " + std::to_string(p));
-        }
-    }
+    });
+    return copy;
 }
 
 // Every pair of instances whose boxes may come within `margin`, as ascending
 // (i < j) rows: coal's dynamic AABB tree, built for this query alone over
 // the placed boxes (each grown by half the margin and by its slack), so
 // nothing about the scene changes and threads never share it
-std::vector<std::int64_t> overlapping(const std::vector<Placed>& placed, double margin) {
+std::vector<trimkit::Unset<std::int64_t>> overlapping(const Placed* placed, std::size_t count, double margin) {
     std::vector<coal::CollisionObject> objects;
-    objects.reserve(placed.size());
+    objects.reserve(count);
     // as many as there could be, written by index, then cut to those kept
-    std::vector<coal::CollisionObject*> registered(placed.size());
+    std::vector<coal::CollisionObject*> registered(count);
     std::size_t kept = 0;
-    std::vector<std::int64_t> rows_of(placed.size());
+    std::vector<std::int64_t> rows_of(count);
     std::iota(rows_of.begin(), rows_of.end(), std::int64_t{0});
-    for (std::size_t i = 0; i < placed.size(); i++) {
+    for (std::size_t i = 0; i < count; i++) {
         if (placed[i].mesh->empty()) {
             continue;  // a mesh without faces never touches anything
         }
@@ -844,10 +865,9 @@ std::vector<std::int64_t> overlapping(const std::vector<Placed>& placed, double 
     // Each is a candidate only: `may_touch` holds it to the margin, as it
     // holds the explicit pairs
     std::sort(candidates.pairs.begin(), candidates.pairs.end());
-    std::vector<std::int64_t> rows(2 * candidates.pairs.size());
+    std::vector<trimkit::Unset<std::int64_t>> rows(2 * candidates.pairs.size());
     for (std::size_t p = 0; p < candidates.pairs.size(); p++) {
-        rows[2 * p] = candidates.pairs[p][0];
-        rows[(2 * p) + 1] = candidates.pairs[p][1];
+        std::copy_n(candidates.pairs[p].data(), 2, trimkit::elements(rows) + (2 * p));
     }
     return rows;
 }
@@ -918,23 +938,21 @@ void trimkit::CollisionMeshes::as_given(std::size_t mesh, std::vector<double>* v
     meshes_[mesh]->as_given(vertices, faces);
 }
 
-std::vector<double> trimkit::CollisionMeshes::boxes(const Instances& instances) const {
-    const std::vector<Placed> placed = place(meshes_, instances);
-    std::vector<double> boxes(6 * placed.size());
-    for (std::size_t i = 0; i < placed.size(); i++) {
-        for (std::size_t axis = 0; axis < 3; axis++) {
-            boxes[(6 * i) + axis] = placed[i].corners.lowest[axis];
-            boxes[(6 * i) + 3 + axis] = placed[i].corners.highest[axis];
-        }
-    }
+std::vector<trimkit::Unset<double>> trimkit::CollisionMeshes::boxes(const InstanceArrays& instances) const {
+    const std::size_t count = count_instances(instances, meshes_.size());
+    std::vector<Unset<double>> boxes(6 * count);
+    place_each(meshes_, instances, count,
+               [&](std::size_t i, const CollisionMesh& /*mesh*/, const coal::Transform3s& /*pose*/,
+                   const PointBounds& corners) {
+                   std::copy_n(corners.lowest, 3, elements(boxes) + (6 * i));
+                   std::copy_n(corners.highest, 3, elements(boxes) + (6 * i) + 3);
+               });
     return boxes;
 }
 
-void trimkit::CollisionMeshes::collides(const Instances& instances,
-                                        const std::optional<std::vector<std::int64_t>>& pairs, double margin,
-                                        std::int64_t maximum_contacts, const parallel::Stop& stop,
-                                        std::vector<Unset<std::int64_t>>* touching,
-                                        std::vector<Unset<CollisionRow>>* contacts) const {
+void trimkit::CollisionMeshes::collides(const InstanceArrays& instances, const std::optional<InstancePairs>& pairs,
+                                        double margin, std::int64_t maximum_contacts, const parallel::Stop& stop,
+                                        std::vector<Unset<std::int64_t>>* touching, CollisionColumns* contacts) const {
     // NOLINTNEXTLINE(readability-simplify-boolean-expr): negated, so NaN is refused too
     if (!(margin >= 0.0 && margin <= COORDINATE_LIMIT)) {
         refuse(std::string("margin must be at least 0 and within ") + COORDINATE_LIMIT_TEXT);
@@ -942,113 +960,104 @@ void trimkit::CollisionMeshes::collides(const Instances& instances,
     if (maximum_contacts < 1) {
         refuse("maximum_contacts must be at least 1");
     }
-    const std::vector<Placed> placed = place(meshes_, instances);
+    const std::vector<Unset<Placed>> held = place_all(meshes_, instances);
+    const Placed* placed = elements(held);
     // the pairs to test: the given rows, or the boxes' candidates
-    std::vector<std::int64_t> candidates;
-    if (pairs) {
-        check_pairs(*pairs, placed.size());
-    } else {
-        candidates = overlapping(placed, margin);
-    }
-    const std::int64_t* rows = pairs ? pairs->data() : candidates.data();
-    const std::size_t pair_count = (pairs ? pairs->size() : candidates.size()) / 2;
-    if (contacts != nullptr) {
-        // Every contact of each pair that touches, as many as
-        // `maximum_contacts` per pair, as coal's contact request finds them
-        // through the same cull and kernels: in pair order, each pair's in coal's
-        coal::CollisionRequest request(coal::CONTACT, at_most(maximum_contacts));
-        request.security_margin = margin;
-        request.distance_upper_bound = 0;  // as below: separated pairs stop early
-        Gathered<CollisionRow> found;
-        gather_in_parallel<CollisionRow>(
-            pair_count, &found,
-            [&](std::size_t begin, std::size_t end, std::vector<CollisionRow>& kept) {
+    const std::vector<Unset<std::int64_t>> named =
+        pairs ? read_pairs(*pairs, held.size()) : overlapping(placed, held.size(), margin);
+    const std::int64_t* rows = elements(named);
+    const std::size_t pair_count = named.size() / 2;
+    coal::CollisionRequest request(contacts != nullptr ? coal::CONTACT : coal::NO_REQUEST,
+                                   contacts != nullptr ? at_most(maximum_contacts) : 1);
+    request.security_margin = margin;
+    // GJK stops at the first plane that separates a pair by more than the
+    // margin (`set` raises this bound to it): coal's default bound is
+    // infinite, which measured every separated pair's distance in full
+    request.distance_upper_bound = 0;
+    // one pass: each pair culled, then tested, and `keep(p, a, b, result, kept)`
+    // for those that touch, so what it keeps is in pair order
+    const auto gather_touching = [&](auto* found, const auto& keep) {
+        gather_in_parallel(
+            pair_count, found,
+            [&](std::size_t begin, std::size_t end, auto& kept) {
                 coal::GJKSolver solver;
                 NodePairs pending;
                 coal::CollisionResult result;
                 for (std::size_t p = begin; p < end; p++) {
                     const Placed& a = placed[static_cast<std::size_t>(rows[2 * p])];
                     const Placed& b = placed[static_cast<std::size_t>(rows[(2 * p) + 1])];
-                    if (!may_touch(a, b, request) || !collide_pair(a, b, request, solver, pending, result)) {
-                        continue;
-                    }
-                    const bool swapped = swapped_for(a, b);
-                    // coal signs two crossing triangles by how deep each
-                    // reaches as a solid, but a surface has no inside: two of
-                    // them are 0 apart once they touch, with no direction, as
-                    // distance_pair measures them
-                    const bool surfaces = a.mesh->convex() == nullptr && b.mesh->convex() == nullptr;
-                    for (const coal::Contact& contact : result.getContacts()) {
-                        CollisionRow& row = kept.emplace_back();
-                        row.pair[0] = rows[2 * p];
-                        row.pair[1] = rows[(2 * p) + 1];
-                        const bool crossing = surfaces && !(contact.penetration_depth > 0.0);
-                        const coal::Vec3s normal =
-                            crossing ? coal::Vec3s::Constant(std::numeric_limits<double>::quiet_NaN()) : contact.normal;
-                        write_witness(swapped, contact.b1, contact.b2, contact.nearest_points, normal,
-                                      crossing ? 0.0 : contact.penetration_depth, &row);
+                    if (may_touch(a, b, request) && collide_pair(a, b, request, solver, pending, result)) {
+                        keep(p, a, b, result, kept);
                     }
                 }
             },
             stop);
-        *contacts = gathered_rows(found);
+    };
+    if (contacts == nullptr) {
+        Gathered<std::int64_t> found;
+        gather_touching(&found, [&](std::size_t p, const Placed& /*a*/, const Placed& /*b*/,
+                                    const coal::CollisionResult& /*result*/, std::vector<std::int64_t>& kept) {
+            kept.insert(kept.end(), rows + (2 * p), rows + (2 * p) + 2);
+        });
+        *touching = gathered_rows(found);
         return;
     }
-    coal::CollisionRequest request(coal::NO_REQUEST, 1);
-    request.security_margin = margin;
-    // GJK stops at the first plane that separates a pair by more than the
-    // margin (`set` raises this bound to it): coal's default bound is
-    // infinite, which measured every separated pair's distance in full
-    request.distance_upper_bound = 0;
-    // one pass: each pair culled, then tested, keeping those that touch
-    Gathered<std::int64_t> found;
-    gather_in_parallel<std::int64_t>(
-        pair_count, &found,
-        [&](std::size_t begin, std::size_t end, std::vector<std::int64_t>& kept) {
-            coal::GJKSolver solver;
-            NodePairs pending;
-            coal::CollisionResult result;
-            for (std::size_t p = begin; p < end; p++) {
-                const Placed& a = placed[static_cast<std::size_t>(rows[2 * p])];
-                const Placed& b = placed[static_cast<std::size_t>(rows[(2 * p) + 1])];
-                if (may_touch(a, b, request) && collide_pair(a, b, request, solver, pending, result)) {
-                    kept.push_back(rows[2 * p]);
-                    kept.push_back(rows[(2 * p) + 1]);
-                }
-            }
-        },
-        stop);
-    *touching = gathered_rows(found);
+    // every contact of each pair that touches, as many as `maximum_contacts`
+    // per pair, as coal's contact request finds them: each pair's in coal's order
+    Gathered<CollisionRow> found;
+    gather_touching(&found, [&](std::size_t p, const Placed& a, const Placed& b, const coal::CollisionResult& result,
+                                std::vector<CollisionRow>& kept) {
+        const bool swapped = swapped_for(a, b);
+        // coal signs two crossing triangles by how deep each reaches as a
+        // solid, but a surface has no inside: two of them are 0 apart once
+        // they touch, with no direction, as distance_pair measures them
+        const bool surfaces = a.mesh->convex() == nullptr && b.mesh->convex() == nullptr;
+        for (const coal::Contact& contact : result.getContacts()) {
+            CollisionRow& row = kept.emplace_back();
+            std::copy_n(rows + (2 * p), 2, row.pair);
+            const bool crossing = surfaces && !(contact.penetration_depth > 0.0);
+            const coal::Vec3s normal =
+                crossing ? coal::Vec3s::Constant(std::numeric_limits<double>::quiet_NaN()) : contact.normal;
+            write_witness(swapped, contact.b1, contact.b2, contact.nearest_points, normal,
+                          crossing ? 0.0 : contact.penetration_depth, &row);
+        }
+    });
+    *contacts = CollisionColumns(found.size());
+    found.write([&](std::size_t offset, const CollisionRow* chunk, std::size_t count) {
+        for (std::size_t r = 0; r < count; r++) {
+            contacts->put(offset + r, chunk[r]);
+        }
+    });
 }
 
-std::vector<trimkit::Unset<trimkit::CollisionRow>> trimkit::CollisionMeshes::distances(
-    const Instances& instances, const std::optional<std::vector<std::int64_t>>& pairs, double upper_bound,
-    const parallel::Stop& stop) const {
+trimkit::CollisionColumns trimkit::CollisionMeshes::distances(const InstanceArrays& instances,
+                                                              const std::optional<InstancePairs>& pairs,
+                                                              double upper_bound, const parallel::Stop& stop) const {
     if (!(upper_bound > 0.0)) {
         refuse("upper_bound must be positive");
     }
-    const std::vector<Placed> placed = place(meshes_, instances);
+    const std::vector<Unset<Placed>> held = place_all(meshes_, instances);
+    const Placed* placed = elements(held);
+    const std::size_t count = held.size();
     // every pair is measured, so every pair is named: the given rows, or
     // each i < j in numpy.triu_indices order, found from where each row
     // of them starts rather than listed
-    const std::int64_t* rows = nullptr;
-    std::vector<std::size_t> starts(placed.size());
+    std::vector<Unset<std::int64_t>> named;
+    std::vector<std::size_t> starts(pairs ? 0 : count);
     std::size_t pair_count = 0;
     if (pairs) {
-        check_pairs(*pairs, placed.size());
-        rows = pairs->data();
-        pair_count = pairs->size() / 2;
+        named = read_pairs(*pairs, count);
+        pair_count = pairs->count;
     } else {
         // k(k - 1) / 2 of them: counted first, so the sum below can't wrap
-        static_cast<void>(element_count(placed.size(), placed.empty() ? 0 : placed.size() - 1));
-        for (std::size_t i = 0; i < placed.size(); i++) {
+        static_cast<void>(element_count(count, std::max<std::size_t>(count, 1) - 1));
+        for (std::size_t i = 0; i < count; i++) {
             starts[i] = pair_count;
-            pair_count += placed.size() - 1 - i;
+            pair_count += count - 1 - i;
         }
     }
-    // every row written once, by its pair, so none is filled first
-    std::vector<Unset<CollisionRow>> measured(pair_count);
-    CollisionRow* out = elements(measured);
+    const std::int64_t* rows = elements(named);
+    CollisionColumns measured(pair_count);
     const coal::DistanceRequest request;
     // one pass: each pair culled, then measured
     in_parallel(
@@ -1057,20 +1066,35 @@ std::vector<trimkit::Unset<trimkit::CollisionRow>> trimkit::CollisionMeshes::dis
             coal::GJKSolver solver;
             NodePairs pending;
             coal::DistanceResult result;
+            // of every pair, the one before the range's first, to step on from:
+            // its row is the last to start at or before `begin`
+            std::size_t first = 0;
+            std::size_t second = 0;
+            if (!pairs) {
+                first = static_cast<std::size_t>(std::upper_bound(starts.begin(), starts.end(), begin) -
+                                                 starts.begin() - 1);
+                second = first + (begin - starts[first]);
+            }
             for (std::size_t p = begin; p < end; p++) {
-                std::size_t first = 0;
-                std::size_t second = 0;
-                pair_at(rows, starts, p, &first, &second);
-                out[p].pair[0] = static_cast<std::int64_t>(first);
-                out[p].pair[1] = static_cast<std::int64_t>(second);
+                if (pairs) {
+                    first = static_cast<std::size_t>(rows[2 * p]);
+                    second = static_cast<std::size_t>(rows[(2 * p) + 1]);
+                } else if (++second == count) {
+                    first++;
+                    second = first + 1;
+                }
+                CollisionRow row{};
+                row.pair[0] = static_cast<std::int64_t>(first);
+                row.pair[1] = static_cast<std::int64_t>(second);
                 const Placed& a = placed[first];
                 const Placed& b = placed[second];
                 const double cutoff = cutoff_for(a, b, upper_bound);
                 if (may_be_within(a, b, cutoff)) {
-                    distance_pair(a, b, request, upper_bound, cutoff, solver, pending, result, &out[p]);
+                    distance_pair(a, b, request, upper_bound, cutoff, solver, pending, result, &row);
                 } else {
-                    write_far(&out[p]);
+                    write_far(&row);
                 }
+                measured.put(p, row);
             }
         },
         stop);

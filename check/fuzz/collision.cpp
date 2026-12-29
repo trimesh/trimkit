@@ -200,23 +200,25 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     const trimkit::CollisionMeshes scene(
         {{first_vertices.data(), first.vertices.size(), first_faces.data(), first.faces.size(), false},
          {second_vertices.data(), second.vertices.size(), second_faces.data(), second.faces.size(), false}});
-    trimkit::Instances instances;
-    instances.count = 2;
-    instances.given_matrices = true;
+    std::vector<double> matrices;
     for (const coal::Transform3s& pose : {first_pose, second_pose}) {
         for (Eigen::Index r = 0; r < 3; r++) {
-            instances.matrices.insert(instances.matrices.end(), {pose.getRotation()(r, 0), pose.getRotation()(r, 1),
-                                                                 pose.getRotation()(r, 2), pose.getTranslation()[r]});
+            matrices.insert(matrices.end(), {pose.getRotation()(r, 0), pose.getRotation()(r, 1),
+                                             pose.getRotation()(r, 2), pose.getTranslation()[r]});
         }
-        instances.matrices.insert(instances.matrices.end(), {0.0, 0.0, 0.0, 1.0});
+        matrices.insert(matrices.end(), {0.0, 0.0, 0.0, 1.0});
     }
+    trimkit::InstanceArrays given;
+    given.given_matrices = true;
+    given.matrices = matrices.data();
+    given.matrix_rows = 2;
     std::vector<trimkit::Unset<std::int64_t>> collided;
-    scene.collides(instances, std::nullopt, 0.0, 1, trimkit::parallel::Stop{}, &collided, nullptr);
+    scene.collides(given, std::nullopt, 0.0, 1, trimkit::parallel::Stop{}, &collided, nullptr);
     if (!collided.empty() != any_touch && (!touching || deepest > ROUNDING)) {
         __builtin_trap();
     }
-    std::vector<trimkit::Unset<trimkit::CollisionRow>> measured =
-        scene.distances(instances, std::nullopt, trimkit::COORDINATE_LIMIT, trimkit::parallel::Stop{});
+    const trimkit::CollisionColumns measured =
+        scene.distances(given, std::nullopt, trimkit::COORDINATE_LIMIT, trimkit::parallel::Stop{});
     if (measured.size() != 1) {
         __builtin_trap();
     }
@@ -231,7 +233,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     //   0000000000000000000000000000003a00
     // Collision is unaffected. So within that, or touching where the oracle is
     constexpr double DEGENERATE = 1e-5;
-    const double unit_distance = trimkit::elements(measured)[0].distance;
+    const double unit_distance = measured.distances[0].value;
     if (std::abs(unit_distance - least) > (least_degenerate ? DEGENERATE : ROUNDING) &&
         !(touching && unit_distance <= ROUNDING)) {
         __builtin_trap();

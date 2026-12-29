@@ -224,6 +224,13 @@ const char* trimkit::meshopt_encode_view(const std::uint8_t* view, const Meshopt
     const std::size_t vertices = static_cast<std::size_t>(
         std::min<std::uint64_t>(count == 0 ? 0 : std::uint64_t{largest} + 1, std::numeric_limits<std::size_t>::max()));
     if (mode == MeshoptMode::TRIANGLES) {
+        // after a (0, 1, 2) that isn't the first triangle, the encoder's empty
+        // slots match this index and the decoder's don't: it decodes as another
+        // vertex. glTF doesn't allow it, so it is refused wherever it is
+        if (largest == std::numeric_limits<std::uint32_t>::max()) {
+            return "TRIANGLES with an index of 2**32 - 1, which glTF doesn't allow, can't be encoded: meshopt's "
+                   "codec may lose it";
+        }
         encoded->resize(meshopt_encodeIndexBufferBound(count, vertices));
         encoded->resize(meshopt_encodeIndexBuffer(encoded->data(), encoded->size(), indices.data(), count));
     } else {

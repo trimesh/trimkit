@@ -43,6 +43,16 @@
 // three pools written by hand (check/bench/parallel.cpp), or uses much more
 // CPU, in any case it measures.
 //
+// WHY NOT oneTBB OR OPENMP
+//
+// Both are libraries meant to be installed once a machine. In a wheel, a
+// second copy can share the process with another package's, and the two
+// compete for the same cores. Neither is safe after fork(), which
+// multiprocessing, gunicorn and Celery may start their workers by: only the
+// forking thread is in the copy, oneTBB says it doesn't support that, and
+// GCC's OpenMP can hang. This pool starts over in the copy (T5). What is given
+// up is their many years of use, which is why the checks below are what they are.
+//
 // WHAT CHECKS IT, on every `scripts check`
 //
 // The hard part is a job on the caller's stack handed to other threads: no
@@ -268,15 +278,20 @@ constexpr bool too_many_items(std::uint64_t count) { return count > MAX_ITEMS; }
 //      share of what is left: guided self-scheduling, so the last claims are
 //      short, though never under MIN_CLAIM_NS of items while that many are
 //      left (a claim costs as much at a job's end as anywhere, and 1,000 items
-//      of 50 ns once took 124 of them). Within those the caller's aims to take
-//      as long as it has already run the job, MIN_CLAIM_NS to MAX_CLAIM_NS, at
+//      of 50 ns once took 124 of them). Within those it aims to take as long
+//      as its thread has already run the job, MIN_CLAIM_NS to MAX_CLAIM_NS, at
 //      its last range's cost an item: a range shorter than TIMED_NS is counted
 //      as TIMED_NS, which only ever makes the next claim smaller than its aim.
-//      A worker's is always a first claim, MIN_CLAIM_NS of items. There is no
-//      stealing, so a claim is its thread's to finish, and the caller waits at
-//      the end for each worker inside one: what it waits for is then the
-//      smallest claim there is, and the claims that grow are its own. A
-//      caller with no helper and no core free for one claims all that is
+//      The caller's and a worker's alike: at MIN_CLAIM_NS each, 32 threads
+//      claim every 125 ns, about what one contended claim costs, and their
+//      outputs interleave within a page, which they then fault in together
+//      (2026-12-28: a million rays took 115 ms so, and 66 as they grow).
+//      There is no stealing, so a claim is its thread's to finish, and the
+//      caller waits at the end for each worker inside one. Half a share
+//      bounds that: items that cost what the last did are done before the
+//      other threads are through the rest. Only items dearer than those just
+//      timed make a claim outlast the job, as the caller's own always could.
+//      A caller with no helper and no core free for one claims all that is
 //      left, up to ALONE_CLAIM_NS (the most it goes without polling its
 //      Stop): its call is then the serial loop and a few claims.
 //   O1 No thread is set running items but onto a free core. `busy` counts the
@@ -381,6 +396,9 @@ static_assert(helpers_wanted(ItemCost::Coarse, Ran{}, 5, 3) == 3 && helpers_want
 static_assert(spin_ns() <= WAKE_COST_NS, "W3");
 static_assert(claim_items(Ran{}, 0, 1, 1) == 1 && claim_items(Ran{}, 100, 1, 7) == 7, "C1: never empty, min_range");
 static_assert(claim_items(Ran{1e9, 0, 100}, 1'000, 4, 1) == 125, "C1: half an even share");
+static_assert(claim_items(Ran{8'000, 0, 100}, 1'000'000, 32, 1) == 80 &&
+                  claim_items(Ran{1e9, 0, 100}, 1'000'000, 32, 1) == 500,
+              "C1: a claim grows with what its thread has run, to MAX_CLAIM_NS");
 static_assert(claim_items(Ran{0, 0, 100}, 160, 8, 1) == 40, "C1: never under MIN_CLAIM_NS of items in the tail");
 static_assert(after_range(Ran{}, 10, 4).item_ns == TIMED_NS / 4, "a short range overstates its cost");
 static_assert(claim_items(Ran{1e6, 0, 100}, 1'000'000, 1, 1, true) == 10'000 &&
@@ -1383,7 +1401,7 @@ enum class WorkerStep : std::uint8_t {
     Start,  // started: the next of a spawn chain started, if the wake wants more
     Scan,   // read the wake, then look at each slot for an open job not already drained
     Join,   // counted into that job, and busy if a core is free
-    Claim,  // the next range of it, a first claim at this worker's own measure, if it has a core
+    Claim,  // the next range of it, sized by the policy (C1), if it has a core
     Run,    // that range, timed
     Yield,  // no core for it (O1): out of the job, which may have items yet, to sleep with no spin
     Leave,  // nothing left to claim: out of the job, which this worker never touches again
@@ -1549,10 +1567,7 @@ inline void* worker_main(void* /*unused*/) {
                     step = WorkerStep::Yield;
                     break;
                 }
-                // as if it had run nothing yet: each of a worker's claims is a first claim (C1)
-                step = claim_range(*job, policy::Ran{0, 0, ran.item_ns}, "WorkerClaim", &begin, &end)
-                           ? WorkerStep::Run
-                           : WorkerStep::Leave;
+                step = claim_range(*job, ran, "WorkerClaim", &begin, &end) ? WorkerStep::Run : WorkerStep::Leave;
                 break;
             case WorkerStep::Run:
                 ran = run_range(*job, ran, begin, end);

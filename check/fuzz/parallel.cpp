@@ -690,8 +690,8 @@ void check_policy() {
                                        std::max(static_cast<double>(min_range), policy::MAX_CLAIM_NS / item_ns + 1),
                                    "C1: a claim aimed past MAX_CLAIM_NS");
                         }
-                        // a first claim, as every claim of a worker is: however
-                        // much is left and whoever shares it, MIN_CLAIM_NS of items
+                        // a first claim: however much is left and whoever
+                        // shares it, MIN_CLAIM_NS of items
                         const std::size_t first = policy::claim_items(Ran{0, 0, item_ns}, left, sharing, min_range);
                         expect(static_cast<double>(first) <=
                                    std::max({static_cast<double>(min_range), 1.0,
@@ -874,8 +874,8 @@ void check_workers_yield_their_cores() {
             }
             state.worker_items.fetch_add(1);
             wait_for([&] { return state.full.load(); });
-            // each item costs its time, so a claim is a few of them: free, a
-            // worker's claims would double until they had taken the job whole
+            // each item costs its time, so no claim aims past MAX_CLAIM_NS of
+            // them: free, a worker's would double until they had taken the job whole
             for (std::size_t i = begin; i < end; i++) {
                 spin(1'000);
             }
@@ -914,53 +914,39 @@ void check_workers_yield_their_cores() {
     parallel::hold_idle_workers(false);
 }
 
-// C1 on real calls: a worker's claim never grows. Each item costs twice
-// MIN_CLAIM_NS, so a first claim is one item, and every range a worker runs
-// is one item however long it has run. The caller holds its first item until
-// some worker has run 8 ranges, by which a claim that grew with the time run
-// (as the caller's do) would be several items
-void check_worker_claims_stay_first() {
+// C1 on real calls: a worker's claims grow with what it has run, as the
+// caller's do. Each item costs twice MIN_CLAIM_NS, so a first claim is one
+// item, and only one that grew is more. The caller holds its first item until
+// some worker has claimed more than one, or every item is handed out
+void check_worker_claims_grow() {
     if (!allows_workers(1, "a worker's claims")) {
         return;
     }
     namespace parallel = trimkit::parallel;
-    struct WorkerRanges {
-        std::vector<std::atomic<std::uint32_t>> ranges;  // by thread index
-        std::atomic<std::size_t> longest{0};             // the most items in one range of a worker's
+    struct WorkerClaims {
+        std::atomic<bool> grew{false};
         std::atomic<bool> held{false};
         parallel::RangeJob job;
-        std::uint32_t most() const {
-            std::uint32_t most = 0;
-            for (const auto& count : ranges) {
-                most = std::max(most, count.load());
-            }
-            return most;
-        }
-    } seen{std::vector<std::atomic<std::uint32_t>>(parallel::thread_slots())};
-    constexpr std::uint32_t ENOUGH = 8;
+    } seen;
     seen.job.count = std::size_t{64} * parallel::thread_slots();
     seen.job.item_cost = parallel::ItemCost::Coarse;
     seen.job.body = &seen;
     seen.job.run = [](const void* body, std::size_t begin, std::size_t end) {
         auto& state =
-            *static_cast<WorkerRanges*>(const_cast<void*>(body));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
-        if (parallel::thread_index() == 0) {
-            if (!state.held.exchange(true)) {
-                wait_for([&] { return state.most() >= ENOUGH || state.job.next.load() >= state.job.count; });
+            *static_cast<WorkerClaims*>(const_cast<void*>(body));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+        if (parallel::thread_index() != 0) {
+            if (end - begin > 1) {
+                state.grew.store(true);
             }
-        } else {
-            state.ranges[parallel::thread_index()].fetch_add(1);
-            std::size_t longest = state.longest.load();
-            while (longest < end - begin && !state.longest.compare_exchange_weak(longest, end - begin)) {
-            }
+        } else if (!state.held.exchange(true)) {
+            wait_for([&] { return state.grew.load() || state.job.next.load() >= state.job.count; });
         }
         for (std::size_t i = begin; i < end; i++) {
             spin(2 * static_cast<std::uint32_t>(parallel::policy::MIN_CLAIM_NS));
         }
     };
     parallel::run_job(seen.job);
-    expect(seen.most() >= ENOUGH, "no worker ran enough ranges to show a claim growing");
-    expect(seen.longest.load() == 1, "C1: a worker's claim grew past a first claim");
+    expect(seen.grew.load(), "C1: a worker's claims never grew");
 }
 
 }  // namespace
@@ -1025,7 +1011,7 @@ extern "C" int LLVMFuzzerInitialize(int* /*argc*/, char*** /*argv*/) {
     check_small_calls_wake_no_one();
     check_callers_on_every_core_run_alone();
     check_workers_yield_their_cores();
-    check_worker_claims_stay_first();
+    check_worker_claims_grow();
     check_huge_min_range();
     check_too_many_items();
     check_slots_free();
