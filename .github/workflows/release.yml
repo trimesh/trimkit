@@ -5,9 +5,9 @@
 # Windows, and trimkit.wasm as the npm package `@trimesh/trimkit`. Each
 # registry refuses a version twice, so a push that doesn't bump it uploads
 # nothing. No registry gets anything unless every job that builds or tests
-# passed, whichever package it is for. A push to a release/ branch does
-# everything but the upload: the only way to see macOS and Windows before main
-# does. It lints rather than fuzzes:
+# passed, whichever package it is for (the `tested` job). A push to a release/
+# branch does everything but the upload: the only way to see macOS and Windows
+# before main does. It lints rather than fuzzes:
 # every linter (`lint`, then `static`) before the sdist, and abi3audit with the
 # other wheel checks in every wheel job. The sanitizers and fuzzers are
 # `uv run scripts check`, the gate, run before pushing, and the distribution
@@ -230,9 +230,21 @@ jobs:
           name: npm
           path: build/npm/trimesh-trimkit-*.tgz
 
+  # the one list of what must pass before any registry gets anything: a new job
+  # that builds or tests goes here. One that fails skips this, and so every
+  # publisher: an `if: always()` here would let them run
+  tested:
+    name: every test passed
+    needs: [guest, sdist, wheels, crate, crate-test, npm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: echo "every build and test passed"
+
   publish-crate:
     name: publish to crates.io
-    needs: [sdist, wheels, crate, crate-test, npm, publish] # every test, then after PyPI, and only if it published
+    needs: [tested, publish] # after PyPI, and only if it published
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -263,7 +275,7 @@ jobs:
 
   publish-npm:
     name: publish to npm
-    needs: [sdist, wheels, crate, crate-test, npm] # every test, whichever package it is of
+    needs: tested
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -301,7 +313,7 @@ jobs:
 
   publish:
     name: publish to PyPI
-    needs: [sdist, wheels, crate, crate-test, npm] # every test, whichever package it is of
+    needs: tested
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
