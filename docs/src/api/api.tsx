@@ -25,7 +25,8 @@ function Reference() {
       <p>
         The same library from TypeScript, as <code>trimkit.wasm</code>, one {(site.wasm_bytes / 1e6).toFixed(1)} MB
         WebAssembly module, and from Rust, compiled into the crate: each name is Python's, in camelCase in TypeScript.
-        The <a href="https://github.com/trimesh/trimkit#rust-typescript-and-webassembly">README</a> says where each runs and what it costs. The same few lines in each:
+        The <a href="https://github.com/trimesh/trimkit#rust-typescript-and-webassembly">README</a> says where each runs
+        and what it costs. The same few lines in each:
       </p>
       <Sources name="boxes" />
       <p>

@@ -247,7 +247,8 @@ def meshes() -> Iterator[Benchmark]:
     torus = trimesh.creation.torus(major_radius=1.0, minor_radius=0.3)
     ring, ring_faces = np.ascontiguousarray(torus.vertices), np.ascontiguousarray(torus.faces, dtype=np.int64)
     # vhacdx takes a count before each triangle, as trimesh passes them
-    counted = np.column_stack([np.full(len(ring_faces), 3), ring_faces]).ravel().astype(np.uint32)
+    counts = np.full(len(ring_faces), 3, dtype=np.int64)
+    counted = np.column_stack([counts, ring_faces]).ravel().astype(np.uint32)
     yield Benchmark(
         "split into convex hulls",
         "decompose",
@@ -554,7 +555,8 @@ def measured_wheel() -> Path:
     if installed_from is None:
         sys.exit("this measures the checkout, not a published trimkit: see the top of this file")
     wheel = Path(unquote(urlparse(json.loads(installed_from)["url"]).path))
-    listed = ["git", "ls-files", "-z", "src", "vendor", "scripts/builder.py", "pyproject.toml", "trimkit.toml"]
+    inputs = ["src", "vendor", "scripts/builder.py", "pyproject.toml", "trimkit.toml"]
+    listed = ["git", "ls-files", "-z", *inputs]
     sources = subprocess.run(listed, cwd=ROOT, capture_output=True, text=True, check=True).stdout.split("\0")
     built = wheel.stat().st_mtime
     newer = [s for s in sources if s and (ROOT / s).is_file() and (ROOT / s).stat().st_mtime > built]
@@ -650,8 +652,8 @@ def report(tables: dict[str, list[Result]]) -> str:
     ahead = f"all {wins}" if wins == len(robots) else f"{wins} of these {len(robots)}"
     return "\n".join(
         [
-            f"trimkit is at least 10% faster at {faster} of these {len(packages)} tasks than the package it replaces, "
-            f"by up to {times(max(r.speedup for r in packages))}. Measured on "
+            f"trimkit is at least 10% faster at {faster} of these {len(packages)} tasks than the package "
+            f"it replaces, by up to {times(max(r.speedup for r in packages))}. Measured on "
             f"{datetime.date.today()}, on an {processor()} with {os.cpu_count()} threads. Both sides got the "
             f"same input, and each time is the middle one of {RUNS} separate runs.",
             "",
